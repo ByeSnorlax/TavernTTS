@@ -73,4 +73,17 @@ class EngineUnitTest {
             tmpRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun kokoroStreamingSplitterKeepsClausesCompactAndPreservesNames() {
+        val para = "听见身后手机锁屏那声极轻的咔哒声，正在镜前拨顺右侧深棕长发的刘涛手指明显顿了半秒。透过宽大的全身镜面撞上诸铭扬望过来的深沉视线。"
+        val settings = org.tauritavern.taverntts.engine.TtsSettings(
+            characterNames = listOf("刘涛", "诸铭扬")
+        )
+        val pieces = DynamicLexiconManager.splitForKokoroStreaming(para, settings)
+        assertTrue(pieces.size >= 3)
+        assertTrue(pieces.all { it.length <= 32 })
+        assertTrue(pieces.any { it.contains("刘涛") })
+        assertTrue(pieces.any { it.contains("诸铭扬") })
+    }
 }

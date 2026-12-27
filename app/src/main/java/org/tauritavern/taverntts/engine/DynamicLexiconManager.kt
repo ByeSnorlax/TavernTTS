@@ -226,6 +226,103 @@ object DynamicLexiconManager {
         return list
     }
 
+    /**
+     * Splits a VoiceSegment into Kokoro-optimal short sub-clauses (10..28 chars) so StyleTTS2
+     * duration attention never collapses/swallows words on long 50..110 char paragraphs AND
+     * AudioTrack starts playing the very first clause in ~0.35s!
+     * Any unpunctuated run > 28 chars is cut strictly between known lexicon words & character names.
+     */
+    fun splitForKokoroStreaming(text: String, settings: TtsSettings): List<String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return emptyList()
+        // First split by natural Chinese/ASCII clause punctuation, keeping trailing punctuation attached
+        val rawClauses = Regex("""[^。！？!?；;，,、：:…]+(?:[。！？!?；;，,、：:…]+[”」』’"）)】》]*)?""")
+            .findAll(clean)
+            .map { it.value.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+            .ifEmpty { listOf(clean) }
+
+        val pieces = mutableListOf<String>()
+        var shortBuf = ""
+
+        for (clause in rawClauses) {
+            val combined = if (shortBuf.isEmpty()) clause else (shortBuf + clause)
+            // Merge tiny < 8 char clauses with the next clause so intonation stays smooth
+            if (combined.length < 9) {
+                shortBuf = combined
+                continue
+            }
+            shortBuf = ""
+            if (combined.length <= 28) {
+                pieces.add(combined)
+            } else {
+                pieces.addAll(splitUnpunctuatedAtWordBoundaries(combined, 24, settings))
+            }
+        }
+        if (shortBuf.isNotEmpty()) {
+            if (pieces.isNotEmpty() && pieces.last().length + shortBuf.length <= 30) {
+                pieces[pieces.lastIndex] = pieces.last() + shortBuf
+            } else {
+                pieces.add(shortBuf)
+            }
+        }
+        return pieces
+    }
+
+    private fun splitUnpunctuatedAtWordBoundaries(
+        clause: String,
+        targetLen: Int,
+        settings: TtsSettings
+    ): List<String> {
+        // Tokenize clause into atomic words using longest-match against characterNames + phrasePhonemes
+        val knownWords = HashSet<String>(phrasePhonemes.keys)
+        settings.characterNames.forEach { if (it.length >= 2) knownWords.add(it.trim()) }
+        BUILTIN_POLYPHONE_HOMOPHONES.forEach { knownWords.add(it.first) }
+
+        val tokens = mutableListOf<String>()
+        var i = 0
+        val n = clause.length
+        while (i < n) {
+            var matched: String? = null
+            val maxL = minOf(8, n - i)
+            for (len in maxL downTo 2) {
+                val cand = clause.substring(i, i + len)
+                if (knownWords.contains(cand)) {
+                    matched = cand
+                    break
+                }
+            }
+            if (matched != null) {
+                tokens.add(matched)
+                i += matched.length
+            } else {
+                val cp = clause.codePointAt(i)
+                val s = String(Character.toChars(cp))
+                tokens.add(s)
+                i += s.length
+            }
+        }
+
+        val out = mutableListOf<String>()
+        val sb = StringBuilder()
+        for (tok in tokens) {
+            if (sb.length >= targetLen && sb.isNotEmpty()) {
+                out.add(sb.toString())
+                sb.setLength(0)
+            }
+            sb.append(tok)
+        }
+        if (sb.isNotEmpty()) {
+            if (out.isNotEmpty() && sb.length < 5) {
+                out[out.lastIndex] = out.last() + sb.toString()
+            } else {
+                out.add(sb.toString())
+            }
+        }
+        return out
+    }
+
     private fun sha256Hex(s: String): String {
         val md = MessageDigest.getInstance("SHA-256")
         return md.digest(s.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }

@@ -90,6 +90,7 @@ class TavernPlaybackService : Service() {
         _running.value = true
 
         startOrRestartBridgeServer(AppPrefs.current.bridgePort)
+        org.tauritavern.taverntts.engine.KokoroLocalEngine.prewarmAsync(applicationContext)
 
         scope.launch {
             PlaybackController.snapshot.collect { snap ->

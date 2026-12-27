@@ -262,6 +262,7 @@ object ModelRepository {
             try { tmpArchive.delete() } catch (_: Exception) {}
 
             AppPrefs.update { it.copy(activeModelFolder = destDir.name) }
+            KokoroLocalEngine.prewarmAsync(context)
             _progress.value = ModelDownloadProgress(
                 busy = false,
                 targetFolder = destDir.name,
@@ -340,6 +341,7 @@ object ModelRepository {
             File(destDir, ".install_complete").writeText("ok", Charsets.UTF_8)
 
             AppPrefs.update { it.copy(activeModelFolder = destDir.name) }
+            KokoroLocalEngine.prewarmAsync(context)
             _progress.value = ModelDownloadProgress(
                 busy = false,
                 targetFolder = destDir.name,

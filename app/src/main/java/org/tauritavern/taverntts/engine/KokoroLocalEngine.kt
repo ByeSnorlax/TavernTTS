@@ -39,12 +39,14 @@ object KokoroLocalEngine {
             val syncRes = DynamicLexiconManager.syncUserLexiconFile(dir, settings)
 
             val lexFiles = mutableListOf<String>()
-            File(dir, "lexicon-us-en.txt").takeIf { it.isFile }?.let { lexFiles.add(it.absolutePath) }
             File(dir, "lexicon-zh.txt").takeIf { it.isFile }?.let { lexFiles.add(it.absolutePath) }
+            File(dir, "lexicon-us-en.txt").takeIf { it.isFile }?.let { lexFiles.add(it.absolutePath) }
             if (syncRes.file.isFile && syncRes.entryCount > 0) {
                 // Loaded LAST so user_dynamic_lexicon.txt overrides base lexicon-zh.txt in sherpa-onnx!
                 lexFiles.add(syncRes.file.absolutePath)
             }
+
+            val dictSubDir = File(dir, "dict").takeIf { it.isDirectory }?.absolutePath ?: ""
 
             val fstCandidates = listOf(
                 "phone-zh.fst", "date-zh.fst", "number-zh.fst",
@@ -73,6 +75,7 @@ object KokoroLocalEngine {
                             voices = voicesFile.absolutePath,
                             tokens = tokensFile.absolutePath,
                             dataDir = "",
+                            dictDir = dictSubDir,
                             lexicon = lexFiles.joinToString(",")
                         ),
                         numThreads = settings.numThreads.coerceIn(1, 8),
@@ -81,7 +84,9 @@ object KokoroLocalEngine {
                     ),
                     ruleFsts = ruleFsts,
                     maxNumSentences = 1,
-                    silenceScale = 0.22f
+                    // CRITICAL: must be 1.0f! Kotlin Tts.kt defaulted to 0.2f which triggered
+                    // ScaleSilence(0.2f) energy stripping and chopped quiet consonants/syllables!
+                    silenceScale = 1.0f
                 )
                 val instance = OfflineTts(assetManager = null, config = cfg)
                 tts = instance
@@ -116,21 +121,37 @@ object KokoroLocalEngine {
             val safeSid = sid.coerceIn(0, (numSpeakersCached - 1).coerceAtLeast(0))
             val safeSpeed = speed.coerceIn(0.35f, 4.0f)
 
-            // Critical: raise max_words_in_sentence from sherpa-onnx's default 20 to 90 so 21..85 char
-            // Chinese clauses are NEVER chopped mid-word at character 20!
+            // CRITICAL: silenceScale = 1.0f disables ScaleSilence waveform chopping, and
+            // max_words_in_sentence = 32 keeps Kokoro within its trained StyleTTS2 phoneme window!
             val genCfg = GenerationConfig(
-                silenceScale = 0.22f,
+                silenceScale = 1.0f,
                 speed = safeSpeed,
                 sid = safeSid,
                 extra = mapOf(
-                    "min_words_in_sentence" to "4",
-                    "max_words_in_sentence" to "90"
+                    "min_words_in_sentence" to "3",
+                    "max_words_in_sentence" to "32"
                 )
             )
             val generated = engine.generateWithConfig(text, genCfg)
             val sr = generated.sampleRate.takeIf { it > 0 } ?: sampleRateCached
             val pcm16 = PcmAudioUtils.floatToPcm16Le(generated.samples, volumeGain)
             return PcmChunk(pcm16, sr)
+        }
+    }
+
+    fun prewarmAsync(context: Context) {
+        val appCtx = context.applicationContext
+        Thread {
+            try {
+                if (isModelInstalled(appCtx)) {
+                    ensureLoaded(appCtx, AppPrefs.current)
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            name = "KokoroPrewarmThread"
+            isDaemon = true
+            start()
         }
     }
 
