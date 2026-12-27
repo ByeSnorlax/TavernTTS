@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
         PlaybackController.init(this)
         requestNotifPermissionIfNeeded()
         TavernPlaybackService.ensureRunning(this)
+        AppSelfUpdater.checkUpdate(silent = true)
 
         setContent {
             val darkScheme = darkColorScheme(
@@ -90,6 +91,8 @@ private fun TavernTtsMainScreen() {
     val serviceRunning by TavernPlaybackService.isRunning.collectAsState()
     val dlProgress by ModelRepository.progress.collectAsState()
     val repoModelsTick by ModelRepository.modelsChangedTick.collectAsState()
+    val appUpdate by AppSelfUpdater.state.collectAsState()
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var installedTick by remember { mutableIntStateOf(0) }
@@ -132,12 +135,37 @@ private fun TavernTtsMainScreen() {
                         )
                     }
                     val badgeColor = if (serviceRunning) Color(0xFF10B981) else Color(0xFFF59E0B)
-                    Text(
-                        if (serviceRunning) "● 8775 桥接在线" else "○ 服务未启动",
-                        fontSize = 12.sp,
-                        color = badgeColor,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val updBg = if (appUpdate.hasUpdate) Color(0xFFD97706) else Color(0xFF1E293B)
+                        val updText = when {
+                            appUpdate.downloading -> "下载 ${appUpdate.downloadPercent}%"
+                            appUpdate.hasUpdate -> "🔄 更新 v${appUpdate.latestVersion}"
+                            appUpdate.checking -> "检查中..."
+                            else -> "🔄 检查更新"
+                        }
+                        Text(
+                            updText,
+                            fontSize = 11.5.sp,
+                            color = Color.White,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(updBg)
+                                .clickable {
+                                    showUpdateDialog = true
+                                    if (!appUpdate.hasUpdate && !appUpdate.downloading) {
+                                        AppSelfUpdater.checkUpdate(silent = false)
+                                    }
+                                }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                        Text(
+                            if (serviceRunning) "● 8775" else "○ 离线",
+                            fontSize = 12.sp,
+                            color = badgeColor,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         },
@@ -195,6 +223,79 @@ private fun TavernTtsMainScreen() {
                 )
             }
         }
+    }
+
+    if (showUpdateDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!appUpdate.downloading) showUpdateDialog = false },
+            title = {
+                Text(
+                    if (appUpdate.hasUpdate) "🎉 发现新版本 v${appUpdate.latestVersion}"
+                    else "🔄 应用内一键更新 (当前 v${BuildConfig.VERSION_NAME})"
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (appUpdate.statusMessage.isNotBlank()) {
+                        Text(appUpdate.statusMessage, fontSize = 13.sp, color = Color(0xFF38BDF8))
+                    }
+                    if (!appUpdate.errorMessage.isNullOrBlank()) {
+                        Text("❌ ${appUpdate.errorMessage}", fontSize = 12.5.sp, color = Color(0xFFF87171))
+                    }
+                    if (appUpdate.downloading) {
+                        LinearProgressIndicator(
+                            progress = { (appUpdate.downloadPercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            "${String.format(Locale.US, "%.1f", appUpdate.downloadedMb)} / ${String.format(Locale.US, "%.1f", appUpdate.totalMb)} MB (${appUpdate.downloadPercent}%)",
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    }
+                    if (appUpdate.changelog.isNotBlank()) {
+                        Text(
+                            appUpdate.changelog.take(600),
+                            fontSize = 12.5.sp,
+                            color = Color(0xFFCBD5E1)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                when {
+                    appUpdate.readyApkPath != null && !appUpdate.downloading -> {
+                        Button(onClick = { AppSelfUpdater.installReadyApk(context) }) {
+                            Text("📦 立即覆盖安装")
+                        }
+                    }
+                    appUpdate.hasUpdate -> {
+                        Button(
+                            onClick = { AppSelfUpdater.downloadAndInstall(context) },
+                            enabled = !appUpdate.downloading
+                        ) {
+                            Text(if (appUpdate.downloading) "正在加速下载..." else "⬇️ 一键下载并覆盖安装")
+                        }
+                    }
+                    else -> {
+                        Button(
+                            onClick = { AppSelfUpdater.checkUpdate(silent = false) },
+                            enabled = !appUpdate.checking && !appUpdate.downloading
+                        ) {
+                            Text("重新检查")
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showUpdateDialog = false },
+                    enabled = !appUpdate.downloading
+                ) {
+                    Text("关闭")
+                }
+            }
+        )
     }
 }
 

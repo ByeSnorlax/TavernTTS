@@ -127,21 +127,32 @@ object ModelRepository {
     /**
      * Strict completeness check: verifies minimum real file sizes so a previously interrupted
      * extraction can never masquerade as a valid installed model.
+     * Note: do NOT reject `dir.name.startsWith(".")` here because `stagingDir` is `.staging_*`!
      */
-    fun isValidModelDir(dir: File): Boolean {
-        if (!dir.isDirectory || dir.name.startsWith(".")) return false
+    fun isValidModelDir(dir: File): Boolean = validateModelDirDetail(dir) == null
+
+    fun validateModelDirDetail(dir: File): String? {
+        if (!dir.isDirectory) return "目录不存在"
         val fp32 = File(dir, "model.onnx")
         val int8 = File(dir, "model.int8.onnx")
-        val onnxOk = (fp32.isFile && fp32.length() > 200_000_000L) ||
-            (int8.isFile && int8.length() > 50_000_000L)
-        if (!onnxOk) return false
-
+        val onnxOk = (fp32.isFile && fp32.length() > 150_000_000L) ||
+            (int8.isFile && int8.length() > 40_000_000L)
+        if (!onnxOk) {
+            return "缺少 model(.int8).onnx 或体积不完整 (fp32=${fp32.length() / 1048576}MB, int8=${int8.length() / 1048576}MB)"
+        }
         val voices = File(dir, "voices.bin")
+        if (!voices.isFile || voices.length() < 5_000_000L) {
+            return "voices.bin 缺失或不完整 (${voices.length() / 1048576}MB)"
+        }
         val tokens = File(dir, "tokens.txt")
+        if (!tokens.isFile || tokens.length() < 100L) {
+            return "tokens.txt 缺失 (${tokens.length()}B)"
+        }
         val lexZh = File(dir, "lexicon-zh.txt")
-        return voices.isFile && voices.length() > 10_000_000L &&
-            tokens.isFile && tokens.length() > 200L &&
-            lexZh.isFile && lexZh.length() > 100_000L
+        if (!lexZh.isFile || lexZh.length() < 50_000L) {
+            return "lexicon-zh.txt 缺失或不完整 (${lexZh.length() / 1024}KB)"
+        }
+        return null
     }
 
     fun deleteModel(context: Context, folderName: String) {
@@ -235,8 +246,9 @@ object ModelRepository {
                 )
             }
 
-            if (!isValidModelDir(stagingDir)) {
-                throw IllegalStateException("解压校验未通过：模型核心文件不完整，请重试")
+            val invalidReason = validateModelDirDetail(stagingDir)
+            if (invalidReason != null) {
+                throw IllegalStateException("解压校验未通过：$invalidReason")
             }
 
             val destDir = File(modelsRootDir(context), spec.folderName)
@@ -247,6 +259,7 @@ object ModelRepository {
                 stagingDir.deleteRecursively()
             }
             File(destDir, ".install_complete").writeText("ok", Charsets.UTF_8)
+            try { tmpArchive.delete() } catch (_: Exception) {}
 
             AppPrefs.update { it.copy(activeModelFolder = destDir.name) }
             _progress.value = ModelDownloadProgress(
@@ -312,8 +325,9 @@ object ModelRepository {
                 }
             } ?: throw IllegalStateException("无法读取所选文件")
 
-            if (!isValidModelDir(stagingDir)) {
-                throw IllegalStateException("压缩包内核心文件不完整（需包含 model.onnx、voices.bin、tokens.txt、lexicon-zh.txt）")
+            val invalidReason = validateModelDirDetail(stagingDir)
+            if (invalidReason != null) {
+                throw IllegalStateException("压缩包校验未通过：$invalidReason")
             }
 
             val destDir = File(modelsRootDir(context), folderName)

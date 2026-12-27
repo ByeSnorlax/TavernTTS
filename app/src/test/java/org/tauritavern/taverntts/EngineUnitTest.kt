@@ -58,4 +58,19 @@ class EngineUnitTest {
         assertEquals(listOf("u", "an", "↗", "ɚ", "↓"), wanEr)
         assertTrue(DynamicLexiconManager.BUILTIN_POLYPHONE_HOMOPHONES.any { it.first == "摩挲" && it.second == "摹娑" })
     }
+
+    @Test
+    fun stagingDirWithLeadingDotPassesValidationWhenFilesPresent() {
+        val tmpRoot = java.nio.file.Files.createTempDirectory("taverntts_test").toFile()
+        try {
+            val staging = java.io.File(tmpRoot, ".staging_kokoro-multi-lang-v1_1").apply { mkdirs() }
+            java.io.RandomAccessFile(java.io.File(staging, "model.int8.onnx"), "rw").use { it.setLength(60_000_000L) }
+            java.io.RandomAccessFile(java.io.File(staging, "voices.bin"), "rw").use { it.setLength(12_000_000L) }
+            java.io.RandomAccessFile(java.io.File(staging, "tokens.txt"), "rw").use { it.setLength(512L) }
+            java.io.RandomAccessFile(java.io.File(staging, "lexicon-zh.txt"), "rw").use { it.setLength(120_000L) }
+            assertTrue(org.tauritavern.taverntts.engine.ModelRepository.isValidModelDir(staging))
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
 }
