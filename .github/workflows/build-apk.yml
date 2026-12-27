@@ -46,30 +46,30 @@ jobs:
       - name: Build Signed Release APK
         shell: bash
         run: |
+          VER=$(grep 'versionName = "' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "APP_VER=$VER" >> "$GITHUB_ENV"
           gradle assembleRelease --no-daemon
           APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
           echo "Built APK: $APK_PATH"
-          cp "$APK_PATH" TavernTTS-v1.0.0-arm64-v8a.apk
-          ls -lh TavernTTS-v1.0.0-arm64-v8a.apk
+          cp "$APK_PATH" "TavernTTS-v${VER}-arm64-v8a.apk"
+          ls -lh "TavernTTS-v${VER}-arm64-v8a.apk"
 
       - name: Upload APK Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
           name: TavernTTS-arm64-v8a-apk
-          path: TavernTTS-v1.0.0-arm64-v8a.apk
+          path: TavernTTS-v*-arm64-v8a.apk
 
       - name: Publish to GitHub Release (latest)
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}
-          name: "TavernTTS v1.0.0 (离线 Kokoro v1.1-zh + 免费云端满血晓晓 双擎版)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', env.APP_VER) }}
+          name: "TavernTTS v${{ env.APP_VER }} (离线 Kokoro v1.1-zh + 免费云端满血晓晓 双擎版)"
           body: |
-            ### 🔊 TavernTTS v1.0.0 (专为 TauriTavern & 开源《阅读》打造的原生双擎 TTS)
-            - **主力纯离线引擎**：`sherpa-onnx v2.0.4` + `Kokoro-82M-v1.1-zh`（内置 103 位中英男女音色，App 内一键加速下载或本地导入模型包）
-            - **免费免 Key 云端副引擎**：内置微软 Edge ReadAloud 满血晓晓/晓伊/云希（`Sec-MS-GEC v2` 动态签名，断网自动降级本地离线引擎）
-            - **动态角色词典防断词**：酒馆自动同步当前卡片角色名写入最高优先级 C++ 分词词典，彻底杜绝「刘涛手/指」「诸铭扬望/过来」及高频多音字误读
-            - **独立基准语速校准**：旁白与对话可各自独立调节基准语速与基准音量
-            - **双通道全兼容**：`127.0.0.1:8775` 酒馆双向 WebSocket 桥接（蓝牙耳机/锁屏切段同步酒馆蓝底高亮）+ Android 标准系统全局 TTS 服务（完美替代 MultiTTS 供《阅读》使用）
-          files: TavernTTS-v1.0.0-arm64-v8a.apk
+            ### 🔊 TavernTTS v${{ env.APP_VER }}
+            - **v1.0.1 修复**：模型下载与 BZip2 流式解压迁入全局后台协程（切标签页或退后台绝不中断），新增实时「已解压 MB + 当前文件名」进度跳动，以及临时目录原子安装与模型核心文件体积完整性校验（杜绝半截解压文件残留）。
+            - **双擎支持**：`sherpa-onnx v2.0.4` + `Kokoro-82M-v1.1-zh`（103 位中英男女声纯离线）+ 0 元免 Key 微软 Edge 云端满血晓晓/晓伊/云希。
+            - **防断词 & 播控**：C++ 最长匹配角色动态词典 + 旁白/对话独立基准语速 + `127.0.0.1:8775` 酒馆双向 WebSocket 高亮同步 + 蓝牙耳机/锁屏播控 + 系统全局 TTS 服务。
+          files: TavernTTS-v${{ env.APP_VER }}-arm64-v8a.apk
           overwrite_files: true

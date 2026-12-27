@@ -89,13 +89,14 @@ private fun TavernTtsMainScreen() {
     val playback by PlaybackController.snapshot.collectAsState()
     val serviceRunning by TavernPlaybackService.isRunning.collectAsState()
     val dlProgress by ModelRepository.progress.collectAsState()
+    val repoModelsTick by ModelRepository.modelsChangedTick.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var installedTick by remember { mutableIntStateOf(0) }
-    val installedModels = remember(installedTick, dlProgress.busy, settings.activeModelFolder) {
+    val installedModels = remember(installedTick, repoModelsTick, dlProgress.busy, settings.activeModelFolder) {
         ModelRepository.listInstalledModelFolders(context)
     }
-    val activeModelDir = remember(installedTick, dlProgress.busy, settings.activeModelFolder) {
+    val activeModelDir = remember(installedTick, repoModelsTick, dlProgress.busy, settings.activeModelFolder) {
         ModelRepository.resolveModelDir(context, settings.activeModelFolder)
             ?: ModelRepository.findAnyInstalledModelDir(context)
     }
@@ -446,7 +447,6 @@ private fun ModelManagerTab(
     installedModels: Set<String>,
     onModelsChanged: () -> Unit
 ) {
-    val scope = rememberCoroutineScope()
     var mirrorMode by remember { mutableStateOf("auto") }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -454,13 +454,7 @@ private fun ModelManagerTab(
     ) { uri: Uri? ->
         if (uri != null) {
             val name = queryDisplayName(context, uri) ?: "kokoro-multi-lang-v1_1.tar.bz2"
-            val job = scope.launch {
-                val res = ModelRepository.importLocalArchive(context, uri, name)
-                onModelsChanged()
-                val msg = if (res.isSuccess) "模型导入成功！" else "导入失败：${res.exceptionOrNull()?.message}"
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-            }
-            ModelRepository.attachJob(job)
+            ModelRepository.startImportInBackground(context, uri, name)
         }
     }
 
@@ -548,11 +542,7 @@ private fun ModelManagerTab(
                 if (!installed) {
                     Button(
                         onClick = {
-                            val job = scope.launch {
-                                ModelRepository.downloadAndInstall(context, spec, mirrorMode)
-                                onModelsChanged()
-                            }
-                            ModelRepository.attachJob(job)
+                            ModelRepository.startDownloadInBackground(context, spec, mirrorMode)
                         },
                         enabled = !dlProgress.busy,
                         modifier = Modifier.weight(1f)
