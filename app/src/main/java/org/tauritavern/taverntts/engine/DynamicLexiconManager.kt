@@ -270,6 +270,72 @@ object DynamicLexiconManager {
         return pieces
     }
 
+    /**
+     * Splits an Edge Cloud [VoiceSegment] for low-latency streaming while preserving natural prosody:
+     * - When [isLeadSegment] is true (the very first segment after user taps to read), splits off a
+     *   short 8..28 char lead-in clause at the first natural punctuation (`，、：:。！？`) so the user
+     *   hears speech in ~0.5-0.8s instead of waiting 4.5s for a 250-char paragraph!
+     * - Remaining text is split at natural sentence boundaries (`。！？!?；;…`), only subdividing
+     *   mega-sentences (> 85 chars) at a middle comma around ~55 chars.
+     */
+    fun splitForEdgeStreaming(text: String, isLeadSegment: Boolean): List<String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return emptyList()
+
+        val rawSentences = Regex("""[^。！？!?；;…]+(?:[。！？!?；;…]+[”」』’"）)】》]*)?""")
+            .findAll(clean)
+            .map { it.value.trim() }
+            .filter { it.isNotEmpty() }
+            .toMutableList()
+        if (rawSentences.isEmpty()) {
+            rawSentences.add(clean)
+        }
+
+        val out = ArrayList<String>(rawSentences.size + 2)
+
+        for ((idx, sent) in rawSentences.withIndex()) {
+            var working = sent
+            if (idx == 0 && isLeadSegment && working.length > 22) {
+                val leadCut = findNaturalCommaCut(working, minPos = 7, maxPos = 28)
+                if (leadCut > 0 && working.length - leadCut >= 6) {
+                    out.add(working.substring(0, leadCut).trim())
+                    working = working.substring(leadCut).trim()
+                }
+            }
+
+            while (working.length > 88) {
+                val midCut = findNaturalCommaCut(working, minPos = 32, maxPos = 68)
+                if (midCut > 0 && working.length - midCut >= 8) {
+                    out.add(working.substring(0, midCut).trim())
+                    working = working.substring(midCut).trim()
+                } else {
+                    break
+                }
+            }
+
+            if (working.isNotEmpty()) {
+                if (working.length < 6 && out.isNotEmpty() && out.last().length <= 72) {
+                    out[out.lastIndex] = out.last() + working
+                } else {
+                    out.add(working)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun findNaturalCommaCut(s: String, minPos: Int, maxPos: Int): Int {
+        val upper = minOf(maxPos, s.length - 1)
+        if (minPos > upper) return -1
+        val delimiters = charArrayOf('，', ',', '、', '：', ':')
+        for (i in minPos..upper) {
+            if (delimiters.contains(s[i])) {
+                return i + 1
+            }
+        }
+        return -1
+    }
+
     private fun splitUnpunctuatedAtWordBoundaries(
         clause: String,
         targetLen: Int,

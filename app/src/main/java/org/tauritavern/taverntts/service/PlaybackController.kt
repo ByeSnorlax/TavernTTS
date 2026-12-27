@@ -9,9 +9,11 @@ import android.media.AudioTrack
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -24,12 +26,15 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.tauritavern.taverntts.engine.AppPrefs
 import org.tauritavern.taverntts.engine.DualEngineSynthesizer
+import org.tauritavern.taverntts.engine.EdgeCloudEngine
+import org.tauritavern.taverntts.engine.EngineKind
 import org.tauritavern.taverntts.engine.PcmAudioUtils
-import org.tauritavern.taverntts.engine.PcmChunk
 import org.tauritavern.taverntts.engine.RoleVoiceConfig
 import org.tauritavern.taverntts.engine.SynthesisSubTask
 
@@ -84,6 +89,15 @@ object PlaybackController {
     private var speedOverride: Float? = null
     private var resumeOnTransientFocusGain = false
     private var focusRequest: AudioFocusRequest? = null
+
+    private data class SynthesizedSlice(
+        val paragraphIndex: Int,
+        val paragraphText: String,
+        val isFirstInParagraph: Boolean,
+        val isLastInParagraph: Boolean,
+        val pcm16Le: ByteArray,
+        val engineNote: String
+    )
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
@@ -166,8 +180,7 @@ object PlaybackController {
 
     /**
      * Dedicated single-role voice preview: synthesizes [sampleText] directly with [roleConfig]
-     * (never rerouted by [org.tauritavern.taverntts.engine.DialogueSegmenter] and never silently
-     * downgraded from Edge Cloud to local Kokoro).
+     * (never rerouted by DialogueSegmenter and never silently downgraded to local Kokoro).
      */
     fun previewRoleVoice(
         context: Context,
@@ -210,7 +223,7 @@ object PlaybackController {
         val job = scope.launch {
             val settings = AppPrefs.current
             val tasks = DualEngineSynthesizer.buildRolePreviewSubTasks(appCtx, clean, roleConfig, settings)
-            val ok = streamTasksToAudioTrack(appCtx, sid, tasks, settings, onErrorMain)
+            val ok = streamPreviewTasks(appCtx, sid, clean, tasks, settings, onErrorMain)
             if (ok && isSessionCurrent(sid)) {
                 stop(floorFinished = true)
             }
@@ -334,30 +347,8 @@ object PlaybackController {
         val job = scope.launch {
             val localChunks: List<String> = synchronized(lock) { chunksList.toList() }
             val spd: Float? = synchronized(lock) { speedOverride }
-
-            for (idx in startIdx until localChunks.size) {
-                ensureActive()
-                if (!isSessionCurrent(sid)) return@launch
-
-                synchronized(lock) {
-                    if (!isSessionCurrent(sid)) return@launch
-                    _snapshot.value = _snapshot.value.copy(
-                        chunkIndex = idx,
-                        currentText = localChunks[idx],
-                        synthesizing = true
-                    )
-                }
-                emitState()
-
-                val ok = streamParagraphToAudioTrack(context, sid, localChunks[idx], spd)
-                if (!ok) return@launch
-
-                ensureActive()
-                if (!isSessionCurrent(sid)) return@launch
-                delay(80)
-            }
-
-            if (isSessionCurrent(sid)) {
+            val ok = runContinuousMultiParagraphPipeline(context, sid, localChunks, startIdx, spd)
+            if (ok && isSessionCurrent(sid)) {
                 stop(floorFinished = true)
             }
         }
@@ -371,47 +362,157 @@ object PlaybackController {
     }
 
     /**
-     * Producer-Consumer Sub-Clause Streaming:
-     * Synthesizes clause 0 (~15 chars -> ~0.35s) and immediately opens & starts AudioTrack while
-     * clauses 1..N synthesize concurrently into a buffered channel, cutting startup wait from ~10s to <0.6s!
+     * Zero-Gap Cross-Paragraph Lookahead Pipeline:
+     * - Synthesizes paragraphs `startIdx .. lastIndex` ahead of playback in strict FIFO order using
+     *   2 parallel warm WebSockets in Edge mode (or 1 dedicated CPU thread-pool in Kokoro mode),
+     *   bounded by a 5-slice backpressure window (~25-40s of pre-rendered speech!).
+     * - Keeps ONE continuous [AudioTrack] open across paragraph boundaries so `Paragraph N -> N+1`
+     *   transitions have 0.00s synthesis wait and 0ms AudioTrack reopen glitch.
+     * - Switches WebView paragraph highlight at the exact hardware frame boundary where Paragraph N finishes!
      */
-    private suspend fun streamParagraphToAudioTrack(
+    private suspend fun runContinuousMultiParagraphPipeline(
         context: Context,
         sid: Long,
-        paragraph: String,
+        localChunks: List<String>,
+        startIdx: Int,
         spd: Float?
-    ): Boolean {
+    ): Boolean = coroutineScope {
         val settings = AppPrefs.current
-        val tasks = DualEngineSynthesizer.buildSubTasks(context, paragraph, spd, settings)
-        return streamTasksToAudioTrack(context, sid, tasks, settings, onErrorMain = null)
+        if (settings.engineKind == EngineKind.EDGE_CLOUD) {
+            EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
+        }
+
+        val concurrency = if (settings.engineKind == EngineKind.EDGE_CLOUD) 2 else 1
+        val semaphore = Semaphore(concurrency)
+        val readyChannel = Channel<Deferred<Result<SynthesizedSlice>>>(capacity = 5)
+        val sr = PcmAudioUtils.TARGET_SAMPLE_RATE
+
+        val producer = launch(Dispatchers.IO) {
+            try {
+                for (pIdx in startIdx until localChunks.size) {
+                    ensureActive()
+                    if (!isSessionCurrent(sid)) break
+
+                    val paraText = localChunks[pIdx]
+                    val subTasks = DualEngineSynthesizer.buildSubTasks(
+                        context = context,
+                        paragraph = paraText,
+                        speedOverride = spd,
+                        settings = settings,
+                        allowFallback = true,
+                        isLeadParagraph = (pIdx == startIdx)
+                    )
+                    if (subTasks.isEmpty()) continue
+
+                    for ((sIdx, task) in subTasks.withIndex()) {
+                        ensureActive()
+                        if (!isSessionCurrent(sid)) break
+
+                        val isFirst = (sIdx == 0)
+                        val isLast = (sIdx == subTasks.lastIndex)
+                        val pauseMs = if (isLast) 150 else task.pauseAfterMs
+
+                        val deferred = async(Dispatchers.IO) {
+                            semaphore.withPermit {
+                                runCatching {
+                                    ensureActive()
+                                    val raw = DualEngineSynthesizer.executeSubTask(context, task, settings)
+                                    val norm = if (raw.sampleRate == sr) raw.pcm16Le
+                                    else PcmAudioUtils.resampleMono16Le(raw.pcm16Le, raw.sampleRate, sr)
+                                    val pad = PcmAudioUtils.silence16Le(pauseMs, sr)
+                                    SynthesizedSlice(
+                                        paragraphIndex = pIdx,
+                                        paragraphText = paraText,
+                                        isFirstInParagraph = isFirst,
+                                        isLastInParagraph = isLast,
+                                        pcm16Le = norm + pad,
+                                        engineNote = DualEngineSynthesizer.lastEngineUsedNote
+                                    )
+                                }
+                            }
+                        }
+                        readyChannel.send(deferred)
+                    }
+                }
+            } finally {
+                readyChannel.close()
+            }
+        }
+
+        consumeSlicesIntoSingleAudioTrack(
+            sid = sid,
+            initialParagraphIndex = startIdx,
+            readyChannel = readyChannel,
+            producer = producer,
+            onErrorMain = null
+        )
     }
 
-    private suspend fun streamTasksToAudioTrack(
+    private suspend fun streamPreviewTasks(
         context: Context,
         sid: Long,
+        previewText: String,
         tasks: List<SynthesisSubTask>,
         settings: org.tauritavern.taverntts.engine.TtsSettings,
         onErrorMain: ((String) -> Unit)?
     ): Boolean = coroutineScope {
         if (tasks.isEmpty()) return@coroutineScope true
+        if (settings.engineKind == EngineKind.EDGE_CLOUD) {
+            EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
+        }
+        val concurrency = if (settings.engineKind == EngineKind.EDGE_CLOUD) 2 else 1
+        val semaphore = Semaphore(concurrency)
+        val readyChannel = Channel<Deferred<Result<SynthesizedSlice>>>(capacity = 4)
+        val sr = PcmAudioUtils.TARGET_SAMPLE_RATE
 
-        val channel = Channel<Result<Pair<PcmChunk, Int>>>(capacity = 3)
         val producer = launch(Dispatchers.IO) {
             try {
-                for (task in tasks) {
+                for ((sIdx, task) in tasks.withIndex()) {
                     ensureActive()
                     if (!isSessionCurrent(sid)) break
-                    val res = runCatching {
-                        DualEngineSynthesizer.executeSubTask(context, task, settings) to task.pauseAfterMs
+                    val isFirst = (sIdx == 0)
+                    val isLast = (sIdx == tasks.lastIndex)
+                    val deferred = async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            runCatching {
+                                val raw = DualEngineSynthesizer.executeSubTask(context, task, settings)
+                                val norm = if (raw.sampleRate == sr) raw.pcm16Le
+                                else PcmAudioUtils.resampleMono16Le(raw.pcm16Le, raw.sampleRate, sr)
+                                val pad = PcmAudioUtils.silence16Le(task.pauseAfterMs, sr)
+                                SynthesizedSlice(
+                                    paragraphIndex = 0,
+                                    paragraphText = previewText,
+                                    isFirstInParagraph = isFirst,
+                                    isLastInParagraph = isLast,
+                                    pcm16Le = norm + pad,
+                                    engineNote = DualEngineSynthesizer.lastEngineUsedNote
+                                )
+                            }
+                        }
                     }
-                    channel.send(res)
-                    if (res.isFailure) break
+                    readyChannel.send(deferred)
                 }
             } finally {
-                channel.close()
+                readyChannel.close()
             }
         }
 
+        consumeSlicesIntoSingleAudioTrack(
+            sid = sid,
+            initialParagraphIndex = 0,
+            readyChannel = readyChannel,
+            producer = producer,
+            onErrorMain = onErrorMain
+        )
+    }
+
+    private suspend fun consumeSlicesIntoSingleAudioTrack(
+        sid: Long,
+        initialParagraphIndex: Int,
+        readyChannel: Channel<Deferred<Result<SynthesizedSlice>>>,
+        producer: Job,
+        onErrorMain: ((String) -> Unit)?
+    ): Boolean {
         val sr = PcmAudioUtils.TARGET_SAMPLE_RATE
         val minBuf = AudioTrack.getMinBufferSize(
             sr,
@@ -420,18 +521,20 @@ object PlaybackController {
         ).coerceAtLeast(4096)
 
         var track: AudioTrack? = null
-        var totalFramesWritten = 0
+        var totalFramesWritten = 0L
+        var prevParagraphEndFrame = 0L
+        var displayedParagraphIndex = initialParagraphIndex
 
         try {
-            for (item in channel) {
-                ensureActive()
-                if (!isSessionCurrent(sid)) {
+            for (deferred in readyChannel) {
+                if (!kotlin.coroutines.coroutineContext.isActive || !isSessionCurrent(sid)) {
+                    deferred.cancel()
                     producer.cancel()
-                    return@coroutineScope false
+                    return false
                 }
 
-                val (rawChunk, pauseAfterMs) = item.getOrElse { err ->
-                    Log.e(TAG, "Streaming sub-clause synthesis error", err)
+                val slice = deferred.await().getOrElse { err ->
+                    Log.e(TAG, "Streaming slice synthesis error", err)
                     producer.cancel()
                     val msg = err.message ?: "语音合成失败"
                     synchronized(lock) {
@@ -448,18 +551,53 @@ object PlaybackController {
                     if (onErrorMain != null) {
                         withContext(Dispatchers.Main) { onErrorMain(msg) }
                     }
-                    return@coroutineScope false
+                    return false
+                }
+
+                // Frame-accurate WebView highlight & notification switch at paragraph boundary
+                if (slice.isFirstInParagraph && slice.paragraphIndex != displayedParagraphIndex) {
+                    val activeT = track
+                    if (activeT != null && prevParagraphEndFrame > 0L) {
+                        var guard = 0
+                        while (kotlin.coroutines.coroutineContext.isActive && isSessionCurrent(sid) && guard < 35) {
+                            val played = try {
+                                activeT.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                            } catch (_: Exception) {
+                                prevParagraphEndFrame
+                            }
+                            if (played >= prevParagraphEndFrame - 480L) break
+                            delay(20)
+                            guard++
+                        }
+                    }
+                    displayedParagraphIndex = slice.paragraphIndex
+                    synchronized(lock) {
+                        if (!isSessionCurrent(sid)) {
+                            producer.cancel()
+                            return false
+                        }
+                        _snapshot.value = _snapshot.value.copy(
+                            chunkIndex = slice.paragraphIndex,
+                            currentText = slice.paragraphText,
+                            synthesizing = false,
+                            engineNote = slice.engineNote,
+                            lastError = null
+                        )
+                    }
+                    emitState()
                 }
 
                 if (track == null) {
                     synchronized(lock) {
                         if (!isSessionCurrent(sid)) {
                             producer.cancel()
-                            return@coroutineScope false
+                            return false
                         }
                         _snapshot.value = _snapshot.value.copy(
+                            chunkIndex = slice.paragraphIndex,
+                            currentText = slice.paragraphText,
                             synthesizing = false,
-                            engineNote = DualEngineSynthesizer.lastEngineUsedNote,
+                            engineNote = slice.engineNote,
                             lastError = null
                         )
                     }
@@ -487,7 +625,7 @@ object PlaybackController {
                         if (!isSessionCurrent(sid)) {
                             newTrack.release()
                             producer.cancel()
-                            return@coroutineScope false
+                            return false
                         }
                         stopAndReleaseTrackLocked()
                         activeTrack = newTrack
@@ -496,36 +634,39 @@ object PlaybackController {
                     track = newTrack
                 }
 
-                val normPcm = if (rawChunk.sampleRate == sr) rawChunk.pcm16Le
-                else PcmAudioUtils.resampleMono16Le(rawChunk.pcm16Le, rawChunk.sampleRate, sr)
-                val pad = PcmAudioUtils.silence16Le(pauseAfterMs, sr)
-                val combined = normPcm + pad
-
+                val data = slice.pcm16Le
                 val stepBytes = 1920 // ~40ms slices for instant pause/skip responsiveness
                 var offset = 0
                 val activeT = track
-                while (offset < combined.size) {
+                while (offset < data.size) {
                     if (!kotlin.coroutines.coroutineContext.isActive || !isSessionCurrent(sid)) break
-                    val toWrite = minOf(stepBytes, combined.size - offset)
-                    val written = activeT.write(combined, offset, toWrite)
+                    val toWrite = minOf(stepBytes, data.size - offset)
+                    val written = activeT.write(data, offset, toWrite)
                     if (written <= 0) break
                     offset += written
                 }
-                totalFramesWritten += combined.size / 2
+                totalFramesWritten += (data.size / 2).toLong()
+                if (slice.isLastInParagraph) {
+                    prevParagraphEndFrame = totalFramesWritten
+                }
             }
 
-            // Drain remaining hardware buffer at end of paragraph
+            // Drain final hardware ring buffer at end of floor
             val activeT = track
-            if (activeT != null && totalFramesWritten > 0) {
+            if (activeT != null && totalFramesWritten > 0L) {
                 var guardLoops = 0
                 while (kotlin.coroutines.coroutineContext.isActive && isSessionCurrent(sid) && guardLoops < 45) {
-                    val played = try { activeT.playbackHeadPosition } catch (_: Exception) { totalFramesWritten }
-                    if (played >= totalFramesWritten - 240) break
-                    delay(25)
+                    val played = try {
+                        activeT.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    } catch (_: Exception) {
+                        totalFramesWritten
+                    }
+                    if (played >= totalFramesWritten - 240L) break
+                    delay(20)
                     guardLoops++
                 }
             }
-            return@coroutineScope true
+            return true
         } finally {
             producer.cancel()
             val t = track

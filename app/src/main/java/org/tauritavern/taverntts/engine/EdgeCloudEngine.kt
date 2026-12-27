@@ -2,6 +2,7 @@ package org.tauritavern.taverntts.engine
 
 import android.content.Context
 import android.media.MediaCodec
+import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
@@ -13,19 +14,29 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import java.io.ByteArrayOutputStream
-import java.io.File
+import java.util.ArrayDeque
+import java.util.LinkedHashMap
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 /**
- * Free, zero-API-key Microsoft Edge ReadAloud Neural TTS client (`zh-CN-XiaoxiaoNeural`, etc.)
- * using the exact v2 `Sec-MS-GEC` handshake and hardware `MediaCodec` MP3 -> 24kHz PCM decoding.
+ * High-speed, zero-API-key Microsoft Edge ReadAloud Neural TTS client featuring:
+ * 1. Persistent Multi-Turn Reusable + Pre-Warmed WebSocket Pool (0ms TLS/WS handshake on tap & between sentences);
+ * 2. In-flight request deduplication + 12-clause LRU RAM MP3 cache (joins `/api/prewarm` head-start seamlessly);
+ * 3. Pure in-memory [MediaDataSource] -> hardware [MediaCodec] MP3 decoding (zero flash disk temp-file I/O).
  */
 object EdgeCloudEngine {
     private const val TAG = "EdgeCloudEngine"
     private const val BASE_HOST = "speech.platform.bing.com/consumer/speech/synthesize/readaloud"
+    private const val MAX_POOL_SIZE = 2
+    private const val MAX_IDLE_MS = 26_000L
+    private const val MAX_CONN_LIFETIME_MS = 120_000L
+
     private val SHORT_VOICE_RE = Regex("""^([a-z]{2,}(?:-[A-Z][a-z]{3})?)-([A-Z]{2,})-(.+Neural)$""")
 
     class EdgeVoiceUnsupportedException(message: String) : IllegalArgumentException(message)
@@ -35,14 +46,26 @@ object EdgeCloudEngine {
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
             .build()
     }
 
-    /**
-     * Exact Kotlin port of `rany2/edge-tts` `TTSConfig` voice normalization:
-     * - `zh-CN-XiaoxiaoNeural` -> `Microsoft Server Speech Text to Speech Voice (zh-CN, XiaoxiaoNeural)`
-     * - `zh-CN-liaoning-XiaobeiNeural` -> `Microsoft Server Speech Text to Speech Voice (zh-CN-liaoning, XiaobeiNeural)`
-     */
+    private val prewarmExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "EdgePrewarmWorker").apply { isDaemon = true }
+    }
+
+    private val poolLock = Any()
+    private val idlePool = ArrayDeque<EdgePooledConnection>()
+    private var prewarmingCount = 0
+
+    // In-flight deduplication + tiny 12-entry LRU cache of raw MP3 bytes
+    private val inFlightMp3 = ConcurrentHashMap<String, CompletableFuture<ByteArray>>()
+    private val mp3CacheLock = Any()
+    private val mp3LruCache = object : LinkedHashMap<String, ByteArray>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+            size > 12
+    }
+
     fun formatCanonicalVoiceName(voice: String): String {
         val trimmed = voice.trim()
         val m = SHORT_VOICE_RE.matchEntire(trimmed) ?: return trimmed
@@ -57,6 +80,72 @@ object EdgeCloudEngine {
         return "Microsoft Server Speech Text to Speech Voice ($lang-$region, $name)"
     }
 
+    /**
+     * Pre-opens up to [targetCount] warm TLS WebSockets in the background so the user's next tap
+     * skips the ~800ms DNS + TCP + TLS + HTTP 101 handshake completely.
+     */
+    fun prewarmConnectionsAsync(
+        targetCount: Int = MAX_POOL_SIZE,
+        chromiumVersion: String = AppPrefs.current.edgeChromiumVersion
+    ) {
+        val ver = chromiumVersion.trim().ifEmpty { "143.0.3650.75" }
+        val needed: Int
+        synchronized(poolLock) {
+            pruneExpiredLocked()
+            val desired = targetCount.coerceIn(1, MAX_POOL_SIZE)
+            needed = (desired - (idlePool.size + prewarmingCount)).coerceAtLeast(0)
+            if (needed <= 0) return
+            prewarmingCount += needed
+        }
+        repeat(needed) {
+            prewarmExecutor.execute {
+                var created: EdgePooledConnection? = null
+                try {
+                    created = openNewConnectionWithSkewRetry(ver)
+                } catch (e: Throwable) {
+                    Log.d(TAG, "Background Edge socket prewarm skipped: ${e.message}")
+                } finally {
+                    synchronized(poolLock) {
+                        prewarmingCount = (prewarmingCount - 1).coerceAtLeast(0)
+                        if (created != null && created.isUsable(ver)) {
+                            if (idlePool.size < MAX_POOL_SIZE) {
+                                idlePool.addLast(created)
+                            } else {
+                                created.closeQuietly()
+                            }
+                        } else {
+                            created?.closeQuietly()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Pre-synthesizes a short lead-in clause into the in-memory MP3 LRU cache (or joins an active
+     * in-flight synthesis) without blocking the caller or tying to PlaybackController's job scope.
+     */
+    fun prewarmMp3ClauseAsync(
+        text: String,
+        voiceName: String,
+        speedMultiplier: Float,
+        pitchHz: Int = 0,
+        chromiumVersion: String = AppPrefs.current.edgeChromiumVersion
+    ) {
+        val cleanText = sanitizeText(text)
+        if (cleanText.isEmpty()) return
+        val safeVoice = VoiceCatalog.sanitizeEdgeVoice(voiceName, "zh-CN-XiaoxiaoNeural")
+        val ver = chromiumVersion.trim().ifEmpty { "143.0.3650.75" }
+        prewarmConnectionsAsync(MAX_POOL_SIZE, ver)
+        prewarmExecutor.execute {
+            try {
+                getOrFetchMp3Bytes(cleanText, safeVoice, speedMultiplier, pitchHz, ver)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     fun synthesize(
         context: Context,
         text: String,
@@ -66,32 +155,419 @@ object EdgeCloudEngine {
         pitchHz: Int = 0,
         chromiumVersion: String = AppPrefs.current.edgeChromiumVersion
     ): PcmChunk {
-        val cleanText = text.filter { ch ->
-            val code = ch.code
-            code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20
-        }.trim()
+        val cleanText = sanitizeText(text)
         if (cleanText.isEmpty()) return PcmChunk(ByteArray(0), PcmAudioUtils.TARGET_SAMPLE_RATE)
 
         val safeVoice = VoiceCatalog.sanitizeEdgeVoice(voiceName, "zh-CN-XiaoxiaoNeural")
+        val ver = chromiumVersion.trim().ifEmpty { "143.0.3650.75" }
 
-        val mp3Bytes = try {
-            fetchMp3WithRetry(cleanText, safeVoice, speedMultiplier, pitchHz, chromiumVersion)
+        val mp3Bytes = getOrFetchMp3Bytes(cleanText, safeVoice, speedMultiplier, pitchHz, ver)
+        if (mp3Bytes.isEmpty()) {
+            throw IllegalStateException("Edge 云端未返回音频数据")
+        }
+        val decoded = decodeMp3InMemoryToPcm16(context, mp3Bytes)
+        val gained = PcmAudioUtils.applyGainToPcm16Le(decoded.pcm16Le, volumeGain)
+        return PcmChunk(gained, decoded.sampleRate)
+    }
+
+    private fun sanitizeText(text: String): String =
+        text.filter { ch ->
+            val code = ch.code
+            code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20
+        }.trim()
+
+    private fun getOrFetchMp3Bytes(
+        cleanText: String,
+        safeVoice: String,
+        speedMultiplier: Float,
+        pitchHz: Int,
+        ver: String
+    ): ByteArray {
+        val ratePct = ((speedMultiplier.coerceIn(0.4f, 3.0f) - 1.0f) * 100f).roundToInt()
+        val cacheable = cleanText.length <= 120
+        val key = "$safeVoice|$ratePct|$pitchHz|$cleanText"
+
+        if (cacheable) {
+            synchronized(mp3CacheLock) {
+                mp3LruCache[key]?.let { return it }
+            }
+            inFlightMp3[key]?.let { existing ->
+                try {
+                    return existing.get(25, TimeUnit.SECONDS)
+                } catch (_: Throwable) {
+                    // Fall through to normal fetch if previous flight failed
+                }
+            }
+        }
+
+        val myFuture = CompletableFuture<ByteArray>()
+        if (cacheable) {
+            val prev = inFlightMp3.putIfAbsent(key, myFuture)
+            if (prev != null) {
+                try {
+                    return prev.get(25, TimeUnit.SECONDS)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        try {
+            val bytes = fetchMp3WithPoolAndRetry(cleanText, safeVoice, ratePct, pitchHz, ver)
+            if (cacheable && bytes.isNotEmpty()) {
+                synchronized(mp3CacheLock) {
+                    mp3LruCache[key] = bytes
+                }
+            }
+            myFuture.complete(bytes)
+            return bytes
+        } catch (t: Throwable) {
+            myFuture.completeExceptionally(t)
+            throw t
+        } finally {
+            if (cacheable) {
+                inFlightMp3.remove(key, myFuture)
+            }
+        }
+    }
+
+    private fun fetchMp3WithPoolAndRetry(
+        text: String,
+        safeVoice: String,
+        ratePct: Int,
+        pitchHz: Int,
+        ver: String
+    ): ByteArray {
+        val warmConn = pollWarmConnection(ver)
+        if (warmConn != null) {
+            try {
+                val bytes = warmConn.executeSsmlTurn(text, safeVoice, ratePct, pitchHz)
+                returnConnectionToPool(warmConn, ver)
+                return bytes
+            } catch (unsupported: EdgeVoiceUnsupportedException) {
+                warmConn.closeQuietly()
+                throw unsupported
+            } catch (warmErr: Throwable) {
+                Log.d(TAG, "Warm Edge socket turn ended (${warmErr.message}), retrying on fresh socket...")
+                warmConn.closeQuietly()
+            }
+        }
+
+        // Fresh connection path (with automatic 403 Date clock-skew adjustment + 1 transient retry)
+        var lastErr: Throwable? = null
+        for (attempt in 0..1) {
+            val fresh = try {
+                openNewConnectionWithSkewRetry(ver)
+            } catch (e: Throwable) {
+                lastErr = e
+                if (attempt == 0) continue else throw e
+            }
+            try {
+                val bytes = fresh.executeSsmlTurn(text, safeVoice, ratePct, pitchHz)
+                returnConnectionToPool(fresh, ver)
+                // Keep 2 sockets warm for parallel prefetch
+                prewarmConnectionsAsync(MAX_POOL_SIZE, ver)
+                return bytes
+            } catch (unsupported: EdgeVoiceUnsupportedException) {
+                fresh.closeQuietly()
+                throw unsupported
+            } catch (t: Throwable) {
+                fresh.closeQuietly()
+                lastErr = t
+                if (attempt == 1) throw t
+            }
+        }
+        throw lastErr ?: IllegalStateException("Edge 云端语音合成失败")
+    }
+
+    private fun pollWarmConnection(ver: String): EdgePooledConnection? {
+        synchronized(poolLock) {
+            pruneExpiredLocked()
+            while (idlePool.isNotEmpty()) {
+                val c = idlePool.removeFirst()
+                if (c.isUsable(ver)) return c
+                c.closeQuietly()
+            }
+        }
+        return null
+    }
+
+    private fun returnConnectionToPool(conn: EdgePooledConnection, ver: String) {
+        synchronized(poolLock) {
+            pruneExpiredLocked()
+            if (conn.isUsable(ver) && idlePool.size < MAX_POOL_SIZE) {
+                idlePool.addLast(conn)
+            } else {
+                conn.closeQuietly()
+            }
+        }
+    }
+
+    private fun pruneExpiredLocked() {
+        val it = idlePool.iterator()
+        while (it.hasNext()) {
+            val c = it.next()
+            if (!c.isAliveWindow()) {
+                it.remove()
+                c.closeQuietly()
+            }
+        }
+    }
+
+    private fun openNewConnectionWithSkewRetry(ver: String): EdgePooledConnection {
+        return try {
+            EdgePooledConnection(ver).also { it.awaitOpen() }
         } catch (firstErr: HandshakeHttpException) {
             if (firstErr.code == 403 && !firstErr.serverDate.isNullOrBlank()) {
-                Log.w(TAG, "Edge 403 received, adjusting clock skew from Date=${firstErr.serverDate} and retrying...")
+                Log.w(TAG, "Edge 403 received, adjusting clock skew from Date=${firstErr.serverDate}")
                 EdgeDrm.adjustClockSkewFromDateHeader(firstErr.serverDate)
-                fetchMp3WithRetry(cleanText, safeVoice, speedMultiplier, pitchHz, chromiumVersion)
+                EdgePooledConnection(ver).also { it.awaitOpen() }
             } else {
                 throw firstErr
             }
         }
+    }
 
-        if (mp3Bytes.isEmpty()) {
-            throw IllegalStateException("Edge 云端未返回音频数据")
+    private class HandshakeHttpException(
+        val code: Int,
+        val serverDate: String?,
+        message: String
+    ) : RuntimeException(message)
+
+    private class TurnCollector(val requestId: String) {
+        val mp3Buffer = ByteArrayOutputStream(24_576)
+        val latch = CountDownLatch(1)
+        @Volatile var turnEnded = false
+        @Volatile var failure: Throwable? = null
+        @Volatile var remoteCloseCode: Int? = null
+        @Volatile var remoteCloseReason: String? = null
+    }
+
+    /**
+     * Persistent single-owner pooled WebSocket connection that sends `Path:speech.config` once on
+     * open and executes multiple sequential `Path:ssml` turns without re-handshaking TLS/WebSocket.
+     */
+    private class EdgePooledConnection(val ver: String) {
+        private val createdAtMs = System.currentTimeMillis()
+        @Volatile var lastUsedMs = createdAtMs
+        @Volatile var openReady = false
+        @Volatile var dead = false
+        @Volatile private var handshakeFailure: Throwable? = null
+        @Volatile private var activeTurn: TurnCollector? = null
+        private val openLatch = CountDownLatch(1)
+        private val ws: WebSocket
+
+        init {
+            val major = ver.substringBefore('.').ifEmpty { "143" }
+            val connId = UUID.randomUUID().toString().replace("-", "")
+            val secMsGec = EdgeDrm.generateSecMsGecV2()
+            val url = "wss://$BASE_HOST/edge/v1?TrustedClientToken=${EdgeDrm.TRUSTED_CLIENT_TOKEN}" +
+                "&ConnectionId=$connId&Sec-MS-GEC=$secMsGec&Sec-MS-GEC-Version=2-$ver"
+
+            val req = Request.Builder()
+                .url(url)
+                .header("Pragma", "no-cache")
+                .header("Cache-Control", "no-cache")
+                .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36 Edg/$major.0.0.0"
+                )
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Cookie", "muid=${EdgeDrm.generateMuid()};")
+                .build()
+
+            ws = client.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val ts = EdgeDrm.edgeJsDateString()
+                    val cfgFrame = "X-Timestamp:$ts\r\n" +
+                        "Content-Type:application/json; charset=utf-8\r\n" +
+                        "Path:speech.config\r\n\r\n" +
+                        "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":" +
+                        "{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"}," +
+                        "\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}\r\n"
+                    val ok = webSocket.send(cfgFrame)
+                    if (!ok) {
+                        dead = true
+                        handshakeFailure = IllegalStateException("Edge speech.config 发送失败")
+                    } else {
+                        openReady = true
+                        lastUsedMs = System.currentTimeMillis()
+                    }
+                    openLatch.countDown()
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val turn = activeTurn ?: return
+                    if (text.contains("Path:turn.end")) {
+                        if (!text.contains("X-RequestId:", ignoreCase = true) ||
+                            text.contains(turn.requestId, ignoreCase = true)
+                        ) {
+                            turn.turnEnded = true
+                            activeTurn = null
+                            lastUsedMs = System.currentTimeMillis()
+                            turn.latch.countDown()
+                        }
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    val turn = activeTurn ?: return
+                    val arr = bytes.toByteArray()
+                    if (arr.size < 2) return
+                    val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
+                    val payloadStart = 2 + headerLen
+                    if (payloadStart < arr.size) {
+                        val headerText = String(arr, 2, headerLen, Charsets.ISO_8859_1)
+                        if (headerText.contains("Path:audio") &&
+                            (!headerText.contains("X-RequestId:", ignoreCase = true) ||
+                                headerText.contains(turn.requestId, ignoreCase = true))
+                        ) {
+                            synchronized(turn.mp3Buffer) {
+                                turn.mp3Buffer.write(arr, payloadStart, arr.size - payloadStart)
+                            }
+                        }
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    dead = true
+                    val turn = activeTurn
+                    if (turn != null && !turn.turnEnded) {
+                        turn.remoteCloseCode = code
+                        turn.remoteCloseReason = reason
+                        activeTurn = null
+                        turn.latch.countDown()
+                    }
+                    try { webSocket.close(code, reason) } catch (_: Exception) {}
+                    openLatch.countDown()
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    dead = true
+                    val turn = activeTurn
+                    if (turn != null) {
+                        if (turn.remoteCloseCode == null) turn.remoteCloseCode = code
+                        activeTurn = null
+                        turn.latch.countDown()
+                    }
+                    openLatch.countDown()
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    dead = true
+                    val wrapped = if (response != null) {
+                        HandshakeHttpException(
+                            code = response.code,
+                            serverDate = response.header("Date"),
+                            message = "Edge 云端连接 HTTP ${response.code}: ${t.message}"
+                        )
+                    } else {
+                        t
+                    }
+                    if (!openReady) {
+                        handshakeFailure = wrapped
+                    }
+                    val turn = activeTurn
+                    if (turn != null) {
+                        turn.failure = wrapped
+                        activeTurn = null
+                        turn.latch.countDown()
+                    }
+                    openLatch.countDown()
+                }
+            })
         }
-        val decoded = decodeMp3ToPcm16(context, mp3Bytes)
-        val gained = PcmAudioUtils.applyGainToPcm16Le(decoded.pcm16Le, volumeGain)
-        return PcmChunk(gained, decoded.sampleRate)
+
+        fun awaitOpen() {
+            val ok = openLatch.await(10, TimeUnit.SECONDS)
+            if (!ok) {
+                closeQuietly()
+                throw RuntimeException("Edge 云端握手超时 (>10s)")
+            }
+            handshakeFailure?.let {
+                closeQuietly()
+                throw it
+            }
+            if (!openReady || dead) {
+                closeQuietly()
+                throw IllegalStateException("Edge 云端连接未能就绪")
+            }
+        }
+
+        fun isAliveWindow(): Boolean {
+            val now = System.currentTimeMillis()
+            return openReady && !dead &&
+                (now - lastUsedMs) < MAX_IDLE_MS &&
+                (now - createdAtMs) < MAX_CONN_LIFETIME_MS
+        }
+
+        fun isUsable(expectedVer: String): Boolean =
+            ver == expectedVer && activeTurn == null && isAliveWindow()
+
+        fun executeSsmlTurn(
+            text: String,
+            voiceName: String,
+            ratePct: Int,
+            pitchHz: Int
+        ): ByteArray {
+            if (dead || !openReady) throw IllegalStateException("Edge WebSocket 已断开")
+            val rateStr = if (ratePct >= 0) "+$ratePct%" else "$ratePct%"
+            val pitchStr = if (pitchHz >= 0) "+${pitchHz}Hz" else "${pitchHz}Hz"
+            val canonicalVoice = formatCanonicalVoiceName(voiceName)
+            val escaped = escapeXml(text)
+            val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
+                "<voice name='$canonicalVoice'>" +
+                "<prosody pitch='$pitchStr' rate='$rateStr' volume='+0%'>$escaped</prosody>" +
+                "</voice></speak>"
+
+            val reqId = UUID.randomUUID().toString().replace("-", "")
+            val ts = EdgeDrm.edgeJsDateString()
+            val ssmlFrame = "X-RequestId:$reqId\r\n" +
+                "Content-Type:application/ssml+xml\r\n" +
+                "X-Timestamp:${ts}Z\r\n" +
+                "Path:ssml\r\n\r\n$ssml"
+
+            val collector = TurnCollector(reqId)
+            activeTurn = collector
+            if (!ws.send(ssmlFrame)) {
+                activeTurn = null
+                closeQuietly()
+                throw IllegalStateException("Edge WebSocket 发送失败")
+            }
+
+            val finished = collector.latch.await(20, TimeUnit.SECONDS)
+            if (!finished) {
+                activeTurn = null
+                closeQuietly()
+                throw RuntimeException("Edge 云端语音合成超时 (>20s)")
+            }
+            collector.failure?.let {
+                closeQuietly()
+                throw it
+            }
+
+            val audioBytes = synchronized(collector.mp3Buffer) { collector.mp3Buffer.toByteArray() }
+            if (audioBytes.isEmpty() || !collector.turnEnded) {
+                val code = collector.remoteCloseCode
+                val reason = collector.remoteCloseReason.orEmpty()
+                closeQuietly()
+                if (code == 1007) {
+                    throw EdgeVoiceUnsupportedException(
+                        "微软免费 Edge 接口暂不支持音色「$voiceName」(1007 $reason)，请切换其他音色"
+                    )
+                }
+                throw IllegalStateException("Edge 云端连接中断 (code=${code ?: "none"}, bytes=${audioBytes.size})")
+            }
+            lastUsedMs = System.currentTimeMillis()
+            return audioBytes
+        }
+
+        fun closeQuietly() {
+            dead = true
+            activeTurn = null
+            try { ws.cancel() } catch (_: Exception) {}
+        }
     }
 
     /**
@@ -151,7 +627,6 @@ object EdgeCloudEngine {
             }
         }
 
-        // Sort so Mainland zh-CN Female -> zh-TW Female -> Male -> Cantonese -> Multilingual
         val priorityOrder = VoiceCatalog.defaultEdgeVoices.mapIndexed { idx, it -> it.shortName to idx }.toMap()
         val sorted = discovered.distinctBy { it.shortName }.sortedWith(
             compareBy<EdgeVoiceItem> { priorityOrder[it.shortName] ?: (1000 + if (it.shortName.startsWith("zh-")) 0 else 500) }
@@ -199,168 +674,27 @@ object EdgeCloudEngine {
         }
     }
 
-    private fun fetchMp3WithRetry(
-        text: String,
-        voiceName: String,
-        speedMultiplier: Float,
-        pitchHz: Int,
-        chromiumVersion: String
-    ): ByteArray {
+    /**
+     * Pure in-memory MP3 -> 24kHz PCM16LE hardware decode via [MediaDataSource] (API 23+),
+     * avoiding flash storage temp files completely.
+     */
+    private fun decodeMp3InMemoryToPcm16(@Suppress("UNUSED_PARAMETER") context: Context, mp3Bytes: ByteArray): PcmChunk {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
         try {
-            return fetchMp3ViaWebSocket(text, voiceName, speedMultiplier, pitchHz, chromiumVersion)
-        } catch (e: EdgeVoiceUnsupportedException) {
-            throw e
-        } catch (e: HandshakeHttpException) {
-            throw e
-        } catch (transient: Throwable) {
-            Log.w(TAG, "Edge first attempt failed (${transient.message}), retrying once...")
-            return fetchMp3ViaWebSocket(text, voiceName, speedMultiplier, pitchHz, chromiumVersion)
-        }
-    }
-
-    private class HandshakeHttpException(
-        val code: Int,
-        val serverDate: String?,
-        message: String
-    ) : RuntimeException(message)
-
-    private fun fetchMp3ViaWebSocket(
-        text: String,
-        voiceName: String,
-        speedMultiplier: Float,
-        pitchHz: Int,
-        chromiumVersion: String
-    ): ByteArray {
-        val ver = chromiumVersion.trim().ifEmpty { "143.0.3650.75" }
-        val major = ver.substringBefore('.').ifEmpty { "143" }
-        val connId = UUID.randomUUID().toString().replace("-", "")
-        val secMsGec = EdgeDrm.generateSecMsGecV2()
-        val url = "wss://$BASE_HOST/edge/v1?TrustedClientToken=${EdgeDrm.TRUSTED_CLIENT_TOKEN}" +
-            "&ConnectionId=$connId&Sec-MS-GEC=$secMsGec&Sec-MS-GEC-Version=2-$ver"
-
-        val req = Request.Builder()
-            .url(url)
-            .header("Pragma", "no-cache")
-            .header("Cache-Control", "no-cache")
-            .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36 Edg/$major.0.0.0"
-            )
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Cookie", "muid=${EdgeDrm.generateMuid()};")
-            .build()
-
-        val ratePct = ((speedMultiplier.coerceIn(0.4f, 3.0f) - 1.0f) * 100f).roundToInt()
-        val rateStr = if (ratePct >= 0) "+$ratePct%" else "$ratePct%"
-        val pitchStr = if (pitchHz >= 0) "+${pitchHz}Hz" else "${pitchHz}Hz"
-        val canonicalVoice = formatCanonicalVoiceName(voiceName)
-        val escaped = escapeXml(text)
-        val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
-            "<voice name='$canonicalVoice'>" +
-            "<prosody pitch='$pitchStr' rate='$rateStr' volume='+0%'>$escaped</prosody>" +
-            "</voice></speak>"
-
-        val mp3Buffer = ByteArrayOutputStream()
-        val latch = CountDownLatch(1)
-        var failure: Throwable? = null
-        var turnEnded = false
-        var remoteCloseCode: Int? = null
-        var remoteCloseReason: String? = null
-
-        val ws = client.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                val ts = EdgeDrm.edgeJsDateString()
-                val cfgFrame = "X-Timestamp:$ts\r\n" +
-                    "Content-Type:application/json; charset=utf-8\r\n" +
-                    "Path:speech.config\r\n\r\n" +
-                    "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":" +
-                    "{\"sentenceBoundaryEnabled\":\"true\",\"wordBoundaryEnabled\":\"false\"}," +
-                    "\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}\r\n"
-                webSocket.send(cfgFrame)
-
-                val reqId = UUID.randomUUID().toString().replace("-", "")
-                val ssmlFrame = "X-RequestId:$reqId\r\n" +
-                    "Content-Type:application/ssml+xml\r\n" +
-                    "X-Timestamp:${ts}Z\r\n" +
-                    "Path:ssml\r\n\r\n$ssml"
-                webSocket.send(ssmlFrame)
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text.contains("Path:turn.end")) {
-                    turnEnded = true
-                    webSocket.close(1000, "done")
-                    latch.countDown()
+            extractor.setDataSource(object : MediaDataSource() {
+                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                    if (position >= mp3Bytes.size || position < 0L) return -1
+                    val avail = (mp3Bytes.size - position.toInt()).coerceAtMost(size)
+                    if (avail <= 0) return -1
+                    System.arraycopy(mp3Bytes, position.toInt(), buffer, offset, avail)
+                    return avail
                 }
-            }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                val arr = bytes.toByteArray()
-                if (arr.size < 2) return
-                val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
-                val payloadStart = 2 + headerLen
-                if (payloadStart <= arr.size) {
-                    val headerText = String(arr, 2, headerLen, Charsets.ISO_8859_1)
-                    if (headerText.contains("Path:audio") && payloadStart < arr.size) {
-                        synchronized(mp3Buffer) {
-                            mp3Buffer.write(arr, payloadStart, arr.size - payloadStart)
-                        }
-                    }
-                }
-            }
+                override fun getSize(): Long = mp3Bytes.size.toLong()
+                override fun close() {}
+            })
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (!turnEnded) {
-                    remoteCloseCode = code
-                    remoteCloseReason = reason
-                }
-                webSocket.close(code, reason)
-                latch.countDown()
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                failure = if (response != null) {
-                    HandshakeHttpException(
-                        code = response.code,
-                        serverDate = response.header("Date"),
-                        message = "Edge 云端连接 HTTP ${response.code}: ${t.message}"
-                    )
-                } else {
-                    t
-                }
-                latch.countDown()
-            }
-        })
-
-        val finished = latch.await(25, TimeUnit.SECONDS)
-        if (!finished) {
-            ws.cancel()
-            throw RuntimeException("Edge 云端语音合成超时 (>25s)")
-        }
-        failure?.let { throw it }
-
-        val audioBytes = synchronized(mp3Buffer) { mp3Buffer.toByteArray() }
-        if (audioBytes.isEmpty()) {
-            if (remoteCloseCode == 1007) {
-                throw EdgeVoiceUnsupportedException(
-                    "微软免费 Edge 接口暂不支持音色「$voiceName」(1007 ${remoteCloseReason.orEmpty()})，请切换其他音色"
-                )
-            }
-            throw IllegalStateException(
-                "Edge 云端连接已关闭但未返回音频 (code=${remoteCloseCode ?: "none"})"
-            )
-        }
-        return audioBytes
-    }
-
-    private fun decodeMp3ToPcm16(context: Context, mp3Bytes: ByteArray): PcmChunk {
-        val tmp = File.createTempFile("edge_chunk_", ".mp3", context.cacheDir)
-        try {
-            tmp.writeBytes(mp3Bytes)
-            val extractor = MediaExtractor()
-            extractor.setDataSource(tmp.absolutePath)
             var trackIndex = -1
             var format: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -373,45 +707,45 @@ object EdgeCloudEngine {
                 }
             }
             if (trackIndex < 0 || format == null) {
-                extractor.release()
                 throw IllegalStateException("无法解析 Edge MP3 音频轨道")
             }
             extractor.selectTrack(trackIndex)
             val mime = format.getString(MediaFormat.KEY_MIME)!!
-            val codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(format, null, null, 0)
-            codec.start()
+            val c = MediaCodec.createDecoderByType(mime)
+            codec = c
+            c.configure(format, null, null, 0)
+            c.start()
 
             var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE))
                 format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 24000
             var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
                 format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
 
-            val pcmOut = ByteArrayOutputStream()
+            val pcmOut = ByteArrayOutputStream(mp3Bytes.size * 8)
             val info = MediaCodec.BufferInfo()
             var inputEos = false
             var outputEos = false
 
             while (!outputEos) {
                 if (!inputEos) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    val inIdx = c.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)!!
+                        val inBuf = c.getInputBuffer(inIdx)!!
                         val read = extractor.readSampleData(inBuf, 0)
                         if (read < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            c.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputEos = true
                         } else {
                             val pts = extractor.sampleTime
-                            codec.queueInputBuffer(inIdx, 0, read, pts, 0)
+                            c.queueInputBuffer(inIdx, 0, read, pts, 0)
                             extractor.advance()
                         }
                     }
                 }
-                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                val outIdx = c.dequeueOutputBuffer(info, 10_000)
                 when {
                     outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)
+                        val outBuf = c.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
@@ -419,13 +753,13 @@ object EdgeCloudEngine {
                             outBuf.get(chunk)
                             pcmOut.write(chunk)
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
+                        c.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outputEos = true
                         }
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val of = codec.outputFormat
+                        val of = c.outputFormat
                         if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             sampleRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         }
@@ -435,10 +769,6 @@ object EdgeCloudEngine {
                     }
                 }
             }
-
-            codec.stop()
-            codec.release()
-            extractor.release()
 
             var mono = pcmOut.toByteArray()
             if (channels == 2) {
@@ -450,7 +780,9 @@ object EdgeCloudEngine {
             }
             return PcmChunk(mono, sampleRate)
         } finally {
-            try { tmp.delete() } catch (_: Exception) {}
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
         }
     }
 

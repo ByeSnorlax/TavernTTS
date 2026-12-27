@@ -91,6 +91,12 @@ class TavernPlaybackService : Service() {
 
         startOrRestartBridgeServer(AppPrefs.current.bridgePort)
         org.tauritavern.taverntts.engine.KokoroLocalEngine.prewarmAsync(applicationContext)
+        if (AppPrefs.current.engineKind == org.tauritavern.taverntts.engine.EngineKind.EDGE_CLOUD) {
+            org.tauritavern.taverntts.engine.EdgeCloudEngine.prewarmConnectionsAsync(
+                2,
+                AppPrefs.current.edgeChromiumVersion
+            )
+        }
 
         scope.launch {
             PlaybackController.snapshot.collect { snap ->

@@ -128,4 +128,18 @@ class EngineUnitTest {
         )
         assertEquals(sample, decoded)
     }
+
+    @Test
+    fun edgeStreamingSplitterExtractsFastLeadInAndPreservesFullText() {
+        val para = "听见身后手机锁屏那声极轻的咔哒声，正在镜前拨顺右侧深棕长发的刘涛手指明显顿了半秒。透过宽大的全身镜面撞上诸铭扬望过来的深沉视线，她原本端庄舒展的白皙脸颊以肉眼可见的速度漫上一层薄薄的绯红。"
+        val leadClauses = DynamicLexiconManager.splitForEdgeStreaming(para, isLeadSegment = true)
+        assertTrue(leadClauses.size >= 3)
+        // First lead-in clause is compact (<= 28 chars) for sub-second startup
+        assertEquals("听见身后手机锁屏那声极轻的咔哒声，", leadClauses.first())
+        assertEquals(para, leadClauses.joinToString(""))
+
+        val followClauses = DynamicLexiconManager.splitForEdgeStreaming(para, isLeadSegment = false)
+        assertEquals(2, followClauses.size)
+        assertEquals(para, followClauses.joinToString(""))
+    }
 }

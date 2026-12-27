@@ -53,6 +53,9 @@ class MainActivity : ComponentActivity() {
         PlaybackController.init(this)
         requestNotifPermissionIfNeeded()
         TavernPlaybackService.ensureRunning(this)
+        if (AppPrefs.current.engineKind == EngineKind.EDGE_CLOUD) {
+            EdgeCloudEngine.prewarmConnectionsAsync(2, AppPrefs.current.edgeChromiumVersion)
+        }
         AppSelfUpdater.checkUpdate(silent = true)
 
         setContent {
@@ -350,13 +353,23 @@ private fun DashboardTab(
                         color = if (selected) Color(0xFF38BDF8) else Color(0xFF334155),
                         shape = RoundedCornerShape(10.dp)
                     )
-                    .clickable { AppPrefs.update { it.copy(engineKind = kind) } }
+                    .clickable {
+                        AppPrefs.update { it.copy(engineKind = kind) }
+                        if (kind == EngineKind.EDGE_CLOUD) {
+                            EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
+                        }
+                    }
                     .padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 RadioButton(
                     selected = selected,
-                    onClick = { AppPrefs.update { it.copy(engineKind = kind) } }
+                    onClick = {
+                        AppPrefs.update { it.copy(engineKind = kind) }
+                        if (kind == EngineKind.EDGE_CLOUD) {
+                            EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
+                        }
+                    }
                 )
                 Spacer(Modifier.width(6.dp))
                 Column(modifier = Modifier.weight(1f)) {

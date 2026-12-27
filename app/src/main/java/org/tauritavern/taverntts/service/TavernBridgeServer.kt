@@ -14,6 +14,8 @@ import org.json.JSONObject
 import org.tauritavern.taverntts.BuildConfig
 import org.tauritavern.taverntts.engine.AppPrefs
 import org.tauritavern.taverntts.engine.DualEngineSynthesizer
+import org.tauritavern.taverntts.engine.EdgeCloudEngine
+import org.tauritavern.taverntts.engine.EngineKind
 import org.tauritavern.taverntts.engine.KokoroLocalEngine
 import org.tauritavern.taverntts.engine.PcmAudioUtils
 import java.io.ByteArrayInputStream
@@ -97,6 +99,9 @@ class TavernBridgeServer(
     private inner class BridgeSocket(handshake: IHTTPSession) : WebSocket(handshake) {
         override fun onOpen() {
             wsClients.add(this)
+            if (AppPrefs.current.engineKind == EngineKind.EDGE_CLOUD) {
+                EdgeCloudEngine.prewarmConnectionsAsync(2, AppPrefs.current.edgeChromiumVersion)
+            }
             try {
                 send(PlaybackController.snapshot.value.toJson("state").toString())
             } catch (_: Exception) {
@@ -136,6 +141,7 @@ class TavernBridgeServer(
         return try {
             when (session.uri) {
                 "/", "/api/status" -> handleStatus()
+                "/api/prewarm" -> handlePrewarm(readJsonBody(session))
                 "/api/lexicon/characters" -> handleSyncCharacters(readJsonBody(session))
                 "/api/session/start" -> handleSessionStart(readJsonBody(session))
                 "/api/session/control" -> handleSessionControl(readJsonBody(session))
@@ -166,6 +172,9 @@ class TavernBridgeServer(
 
     private fun handleStatus(): Response {
         val prefs = AppPrefs.current
+        if (prefs.engineKind == EngineKind.EDGE_CLOUD) {
+            EdgeCloudEngine.prewarmConnectionsAsync(2, prefs.edgeChromiumVersion)
+        }
         val snap = PlaybackController.snapshot.value
         val modelReady = KokoroLocalEngine.isModelInstalled(context, prefs.activeModelFolder)
         val res = JSONObject().apply {
@@ -189,6 +198,16 @@ class TavernBridgeServer(
             put("ok", true)
             put("totalCharacters", AppPrefs.current.characterNames.size)
         })
+    }
+
+    private fun handlePrewarm(body: JSONObject): Response {
+        val names = extractStringList(body.optJSONArray("characters"))
+        if (names.isNotEmpty()) {
+            AppPrefs.mergeSyncedCharacters(names)
+        }
+        val leadText = body.optString("leadText", "").trim()
+        DualEngineSynthesizer.prewarmLeadTextAsync(context, leadText, AppPrefs.current)
+        return jsonOk(JSONObject().put("ok", true))
     }
 
     private fun handleSessionStart(body: JSONObject): Response {
