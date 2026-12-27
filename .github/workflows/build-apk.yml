@@ -1,0 +1,75 @@
+name: Build & Release TavernTTS APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build TavernTTS (arm64-v8a)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Download official sherpa-onnx v2.0.4 Android AAR
+        shell: bash
+        run: |
+          mkdir -p app/libs
+          curl -fSL --retry 3 -o app/libs/sherpa-onnx-2.0.4.aar \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+          ls -lh app/libs/sherpa-onnx-2.0.4.aar
+
+      - name: Run Unit Tests (EdgeDrm v2 + DialogueSegmenter + DynamicLexicon)
+        shell: bash
+        run: gradle testReleaseUnitTest --no-daemon
+
+      - name: Build Signed Release APK
+        shell: bash
+        run: |
+          gradle assembleRelease --no-daemon
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          echo "Built APK: $APK_PATH"
+          cp "$APK_PATH" TavernTTS-v1.0.0-arm64-v8a.apk
+          ls -lh TavernTTS-v1.0.0-arm64-v8a.apk
+
+      - name: Upload APK Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TavernTTS-arm64-v8a-apk
+          path: TavernTTS-v1.0.0-arm64-v8a.apk
+
+      - name: Publish to GitHub Release (latest)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}
+          name: "TavernTTS v1.0.0 (离线 Kokoro v1.1-zh + 免费云端满血晓晓 双擎版)"
+          body: |
+            ### 🔊 TavernTTS v1.0.0 (专为 TauriTavern & 开源《阅读》打造的原生双擎 TTS)
+            - **主力纯离线引擎**：`sherpa-onnx v2.0.4` + `Kokoro-82M-v1.1-zh`（内置 103 位中英男女音色，App 内一键加速下载或本地导入模型包）
+            - **免费免 Key 云端副引擎**：内置微软 Edge ReadAloud 满血晓晓/晓伊/云希（`Sec-MS-GEC v2` 动态签名，断网自动降级本地离线引擎）
+            - **动态角色词典防断词**：酒馆自动同步当前卡片角色名写入最高优先级 C++ 分词词典，彻底杜绝「刘涛手/指」「诸铭扬望/过来」及高频多音字误读
+            - **独立基准语速校准**：旁白与对话可各自独立调节基准语速与基准音量
+            - **双通道全兼容**：`127.0.0.1:8775` 酒馆双向 WebSocket 桥接（蓝牙耳机/锁屏切段同步酒馆蓝底高亮）+ Android 标准系统全局 TTS 服务（完美替代 MultiTTS 供《阅读》使用）
+          files: TavernTTS-v1.0.0-arm64-v8a.apk
+          overwrite_files: true

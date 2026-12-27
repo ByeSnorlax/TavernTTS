@@ -1,0 +1,895 @@
+package org.tauritavern.taverntts
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.launch
+import org.tauritavern.taverntts.engine.*
+import org.tauritavern.taverntts.service.PlaybackController
+import org.tauritavern.taverntts.service.PlaybackSnapshot
+import org.tauritavern.taverntts.service.TavernPlaybackService
+import java.util.Locale
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        AppPrefs.init(this)
+        PlaybackController.init(this)
+        requestNotifPermissionIfNeeded()
+        TavernPlaybackService.ensureRunning(this)
+
+        setContent {
+            val darkScheme = darkColorScheme(
+                primary = Color(0xFF38BDF8),
+                onPrimary = Color(0xFF082F49),
+                secondary = Color(0xFF10B981),
+                background = Color(0xFF0B1120),
+                surface = Color(0xFF151E32),
+                surfaceVariant = Color(0xFF1E293B),
+                onBackground = Color(0xFFF1F5F9),
+                onSurface = Color(0xFFE2E8F0)
+            )
+            MaterialTheme(colorScheme = darkScheme) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    TavernTtsMainScreen()
+                }
+            }
+        }
+    }
+
+    private fun requestNotifPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TavernTtsMainScreen() {
+    val context = LocalContext.current
+    val settings by AppPrefs.state.collectAsState()
+    val playback by PlaybackController.snapshot.collectAsState()
+    val serviceRunning by TavernPlaybackService.isRunning.collectAsState()
+    val dlProgress by ModelRepository.progress.collectAsState()
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var installedTick by remember { mutableIntStateOf(0) }
+    val installedModels = remember(installedTick, dlProgress.busy, settings.activeModelFolder) {
+        ModelRepository.listInstalledModelFolders(context)
+    }
+    val activeModelDir = remember(installedTick, dlProgress.busy, settings.activeModelFolder) {
+        ModelRepository.resolveModelDir(context, settings.activeModelFolder)
+            ?: ModelRepository.findAnyInstalledModelDir(context)
+    }
+    val kokoroVoices = remember(activeModelDir?.absolutePath) {
+        VoiceCatalog.loadKokoroVoicesFromModelDir(activeModelDir)
+    }
+
+    Scaffold(
+        topBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF111827))
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("🔊 TavernTTS", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "v${BuildConfig.VERSION_NAME}",
+                            fontSize = 11.sp,
+                            color = Color(0xFF38BDF8),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(Color(0xFF0C4A6E).copy(alpha = 0.55f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                    val badgeColor = if (serviceRunning) Color(0xFF10B981) else Color(0xFFF59E0B)
+                    Text(
+                        if (serviceRunning) "● 8775 桥接在线" else "○ 服务未启动",
+                        fontSize = 12.sp,
+                        color = badgeColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        },
+        bottomBar = {
+            NavigationBar(containerColor = Color(0xFF111827)) {
+                val tabs = listOf(
+                    "控制台" to Icons.Default.GraphicEq,
+                    "模型库" to Icons.Default.Download,
+                    "音色语速" to Icons.Default.RecordVoiceOver,
+                    "词典防断" to Icons.Default.MenuBook
+                )
+                tabs.forEachIndexed { index, (label, icon) ->
+                    NavigationBarItem(
+                        selected = selectedTab == index,
+                        onClick = { selectedTab = index },
+                        icon = { Icon(icon, contentDescription = label) },
+                        label = { Text(label, fontSize = 11.5.sp) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            when (selectedTab) {
+                0 -> DashboardTab(
+                    context = context,
+                    settings = settings,
+                    playback = playback,
+                    serviceRunning = serviceRunning,
+                    installedModels = installedModels,
+                    onGoModelTab = { selectedTab = 1 }
+                )
+                1 -> ModelManagerTab(
+                    context = context,
+                    settings = settings,
+                    dlProgress = dlProgress,
+                    installedModels = installedModels,
+                    onModelsChanged = { installedTick++ }
+                )
+                2 -> VoiceAndSpeedTab(
+                    context = context,
+                    settings = settings,
+                    kokoroVoices = kokoroVoices
+                )
+                3 -> LexiconTab(
+                    context = context,
+                    settings = settings
+                )
+            }
+        }
+    }
+}
+
+@SuppressLint("BatteryLife")
+@Composable
+private fun DashboardTab(
+    context: Context,
+    settings: TtsSettings,
+    playback: PlaybackSnapshot,
+    serviceRunning: Boolean,
+    installedModels: Set<String>,
+    onGoModelTab: () -> Unit
+) {
+    val localReady = installedModels.isNotEmpty()
+
+    if (settings.engineKind == EngineKind.KOKORO_LOCAL && !localReady) {
+        SectionCard(title = "⚠️ 首次使用：请先安装本地离线模型", highlightColor = Color(0xFFF59E0B)) {
+            Text(
+                "当前默认使用纯本地离线 Kokoro v1.1-zh 引擎，尚未检测到模型文件。点击下方按钮一键下载（或临时切换为免费云端满血晓晓免下载直接听）。",
+                fontSize = 13.sp,
+                color = Color(0xFFFDE68A)
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onGoModelTab, modifier = Modifier.weight(1f)) {
+                    Text("前往下载离线模型")
+                }
+                OutlinedButton(
+                    onClick = { AppPrefs.update { it.copy(engineKind = EngineKind.EDGE_CLOUD) } },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("先用云端满血晓晓")
+                }
+            }
+        }
+    }
+
+    // Core Dual-Engine Switcher
+    SectionCard(title = "🚀 发声引擎双核切换") {
+        EngineKind.entries.forEach { kind ->
+            val selected = settings.engineKind == kind
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (selected) Color(0xFF0284C7).copy(alpha = 0.24f) else Color(0xFF0F172A))
+                    .border(
+                        width = 1.dp,
+                        color = if (selected) Color(0xFF38BDF8) else Color(0xFF334155),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    .clickable { AppPrefs.update { it.copy(engineKind = kind) } }
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = selected,
+                    onClick = { AppPrefs.update { it.copy(engineKind = kind) } }
+                )
+                Spacer(Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(kind.label, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    val desc = if (kind == EngineKind.KOKORO_LOCAL) {
+                        if (localReady) "✅ 已装模型：${settings.activeModelFolder}（零流量 · 103音色 · 动态角色词典防断词）"
+                        else "纯离线零流量，需先在「模型库」下载约 140MB / 348MB 模型包"
+                    } else {
+                        "0 元免 Key 微软 Edge 云端母版（晓晓/晓伊/云希等），自带上下文语义理解"
+                    }
+                    Text(desc, fontSize = 12.sp, color = Color(0xFF94A3B8))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (settings.engineKind == EngineKind.EDGE_CLOUD) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("断网时自动无缝降级到本地 Kokoro 引擎", fontSize = 13.sp)
+                Switch(
+                    checked = settings.cloudAutoFallbackLocal,
+                    onCheckedChange = { v -> AppPrefs.update { it.copy(cloudAutoFallbackLocal = v) } }
+                )
+            }
+        }
+    }
+
+    // Precision Global Speed Stepper (Mistouch-Free!)
+    SectionCard(title = "⏩ 全局朗读倍速（精准步进防误触）") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "当前全局倍速：${String.format(Locale.US, "%.2f", settings.globalSpeed)}x",
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = Color(0xFF38BDF8)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilledTonalButton(
+                    onClick = { PlaybackController.updateLiveSpeed(settings.globalSpeed - 0.1f) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) { Text("-0.1") }
+                FilledTonalButton(
+                    onClick = { PlaybackController.updateLiveSpeed(settings.globalSpeed + 0.1f) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) { Text("+0.1") }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(1.0f, 1.25f, 1.5f, 1.8f, 2.2f, 2.6f).forEach { preset ->
+                val active = kotlin.math.abs(settings.globalSpeed - preset) < 0.03f
+                OutlinedButton(
+                    onClick = { PlaybackController.updateLiveSpeed(preset) },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(0.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (active) Color(0xFF0284C7).copy(alpha = 0.3f) else Color.Transparent
+                    )
+                ) {
+                    Text("${preset}x", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+
+    // Live Playback & Stress-Test Verification Card
+    SectionCard(title = "🎧 实时播控 & 酒馆易断词段落一键实测") {
+        Text(
+            text = if (playback.playing) {
+                "正在朗读：${playback.title} [段 ${playback.chunkIndex + 1}/${playback.totalChunks}] (${playback.engineNote})"
+            } else {
+                "状态：待命 (${playback.engineNote})"
+            },
+            fontSize = 13.sp,
+            color = if (playback.playing) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+        )
+        if (playback.currentText.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                playback.currentText,
+                fontSize = 12.5.sp,
+                color = Color(0xFFCBD5E1),
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (!playback.lastError.isNullOrBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text("⚠️ ${playback.lastError}", fontSize = 12.5.sp, color = Color(0xFFF87171))
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = {
+                    val testChunks = listOf(
+                        "听见身后手机锁屏那声极轻的咔哒声，正在镜前拨顺右侧深棕长发的刘涛手指明显顿了半秒。透过宽大的全身镜面撞上诸铭扬望过来的深沉视线，她原本端庄舒展的白皙脸颊以肉眼可见的速度漫上一层薄薄的绯红，一直烧到了刚戴好珍珠耳坠的耳垂根部。",
+                        "诸铭扬垂眸看着那行字，指腹在冰凉的钛金属边框上轻轻摩挲了一下，随即按灭屏幕，轻声开口：“<<诸铭扬>>这不过是一场所谓的“契约”罢了，你不用屏住呼吸。”",
+                        "“<<刘涛>>好，我知道了。”她挑了挑眉，殷红的薄唇微启。"
+                    )
+                    PlaybackController.startSession(
+                        context = context,
+                        chunks = testChunks,
+                        startIndex = 0,
+                        speakerTitle = "断词与双音色实测",
+                        characters = listOf("刘涛", "诸铭扬")
+                    )
+                },
+                modifier = Modifier.weight(1.5f)
+            ) {
+                Text("▶ 实测易断词+双音色")
+            }
+            OutlinedButton(
+                onClick = { PlaybackController.togglePlayPause() },
+                enabled = playback.playing,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (playback.paused) "继续" else "暂停")
+            }
+            OutlinedButton(
+                onClick = { PlaybackController.stop() },
+                enabled = playback.playing,
+                modifier = Modifier.weight(0.8f)
+            ) {
+                Text("停止")
+            }
+        }
+    }
+
+    // ColorOS Keep-Alive & System TTS Integration Shortcuts
+    SectionCard(title = "🛡️ 一加 ColorOS 后台保活 & 系统全局 TTS") {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    if (serviceRunning) TavernPlaybackService.stopService(context)
+                    else TavernPlaybackService.ensureRunning(context)
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (serviceRunning) "关闭后台桥接" else "启动 8775 桥接")
+            }
+            OutlinedButton(
+                onClick = {
+                    try {
+                        context.startActivity(Intent("com.android.settings.TTS_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "请在系统设置中搜索：文字转语音", Toast.LENGTH_LONG).show()
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("系统首选 TTS 设置")
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                try {
+                    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                    context.startActivity(i)
+                } catch (_: Exception) {
+                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                if (ignoringBattery) "✅ 已加入电池无限制白名单（锁屏不断流）"
+                else "⚡ 一键申请电池优化白名单（防 ColorOS 锁屏冻结）"
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelManagerTab(
+    context: Context,
+    settings: TtsSettings,
+    dlProgress: ModelDownloadProgress,
+    installedModels: Set<String>,
+    onModelsChanged: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var mirrorMode by remember { mutableStateOf("auto") }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val name = queryDisplayName(context, uri) ?: "kokoro-multi-lang-v1_1.tar.bz2"
+            val job = scope.launch {
+                val res = ModelRepository.importLocalArchive(context, uri, name)
+                onModelsChanged()
+                val msg = if (res.isSuccess) "模型导入成功！" else "导入失败：${res.exceptionOrNull()?.message}"
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+            ModelRepository.attachJob(job)
+        }
+    }
+
+    SectionCard(title = "📦 Kokoro v1.1-zh 离线语音包管理") {
+        Text(
+            "模型只需下载一次并保存在应用私有目录，后续升级 TavernTTS APK 绝不会丢失模型。一加 Ace 5 内存充裕，推荐首选满血 FP32 版！",
+            fontSize = 12.5.sp,
+            color = Color(0xFF94A3B8)
+        )
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("下载线路：", fontSize = 12.5.sp)
+            listOf("auto" to "自动加速", "ghfast" to "镜像1", "ghproxy" to "镜像2", "github" to "直连").forEach { (id, label) ->
+                FilterChip(
+                    selected = mirrorMode == id,
+                    onClick = { mirrorMode = id },
+                    label = { Text(label, fontSize = 11.5.sp) }
+                )
+            }
+        }
+
+        if (dlProgress.busy || dlProgress.stage.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF0F172A))
+                    .padding(10.dp)
+            ) {
+                Text(dlProgress.stage, fontSize = 12.5.sp, color = Color(0xFF38BDF8))
+                if (dlProgress.busy) {
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { (dlProgress.percent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "${String.format(Locale.US, "%.1f", dlProgress.downloadedMb)} / ${String.format(Locale.US, "%.1f", dlProgress.totalMb)} MB (${dlProgress.percent}%)",
+                            fontSize = 11.5.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                        TextButton(onClick = { ModelRepository.cancelActiveDownload() }) {
+                            Text("取消", color = Color(0xFFF87171))
+                        }
+                    }
+                }
+                if (!dlProgress.error.isNullOrBlank()) {
+                    Text("❌ ${dlProgress.error}", fontSize = 12.sp, color = Color(0xFFF87171))
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = { filePicker.launch(arrayOf("*/*")) },
+            enabled = !dlProgress.busy,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("📁 从手机本地导入模型包 (.tar.bz2 / .zip)")
+        }
+    }
+
+    ModelRepository.AVAILABLE_MODELS.forEach { spec ->
+        val installed = installedModels.contains(spec.folderName)
+        val isActive = installed && settings.activeModelFolder == spec.folderName
+        SectionCard(
+            title = spec.title,
+            highlightColor = if (isActive) Color(0xFF10B981) else null
+        ) {
+            Text("${spec.subtitle} · 约 ${spec.approxSizeMb} MB", fontSize = 12.5.sp, color = Color(0xFF94A3B8))
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!installed) {
+                    Button(
+                        onClick = {
+                            val job = scope.launch {
+                                ModelRepository.downloadAndInstall(context, spec, mirrorMode)
+                                onModelsChanged()
+                            }
+                            ModelRepository.attachJob(job)
+                        },
+                        enabled = !dlProgress.busy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("⬇️ 一键下载安装")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            KokoroLocalEngine.release()
+                            AppPrefs.update { it.copy(activeModelFolder = spec.folderName, engineKind = EngineKind.KOKORO_LOCAL) }
+                            onModelsChanged()
+                        },
+                        enabled = !isActive,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isActive) "✅ 当前正在使用" else "切换为此模型")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            ModelRepository.deleteModel(context, spec.folderName)
+                            onModelsChanged()
+                        },
+                        enabled = !dlProgress.busy
+                    ) {
+                        Text("删除", color = Color(0xFFF87171))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceAndSpeedTab(
+    context: Context,
+    settings: TtsSettings,
+    kokoroVoices: List<KokoroVoiceItem>
+) {
+    SectionCard(title = "🎭 旁白 / 对话分角色设置") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("自动拆分引号对白并使用对话音色", fontSize = 13.5.sp)
+            Switch(
+                checked = settings.splitDialogue,
+                onCheckedChange = { v -> AppPrefs.update { it.copy(splitDialogue = v) } }
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("句中 1~4 字「强调短引号」转连读不断句", fontSize = 13.5.sp)
+            Switch(
+                checked = settings.unwrapEmphasisQuotes,
+                onCheckedChange = { v -> AppPrefs.update { it.copy(unwrapEmphasisQuotes = v) } }
+            )
+        }
+    }
+
+    RoleVoiceEditorCard(
+        title = "📖 旁白发音人（独立基准语速与音量校准）",
+        roleConfig = settings.narrator,
+        engineKind = settings.engineKind,
+        kokoroVoices = kokoroVoices,
+        onUpdate = { next -> AppPrefs.update { it.copy(narrator = next) } },
+        onPreview = {
+            PlaybackController.startSession(
+                context = context,
+                chunks = listOf("哑光黑胡桃木房门在身后沉稳合拢，指腹在冰凉的钛金属边框上轻轻摩挲了一下。"),
+                speakerTitle = "旁白试听"
+            )
+        }
+    )
+
+    RoleVoiceEditorCard(
+        title = "💬 对话发音人（解决两音色天生语速不一）",
+        roleConfig = settings.dialogue,
+        engineKind = settings.engineKind,
+        kokoroVoices = kokoroVoices,
+        onUpdate = { next -> AppPrefs.update { it.copy(dialogue = next) } },
+        onPreview = {
+            PlaybackController.startSession(
+                context = context,
+                chunks = listOf("“你好呀，现在旁白和对话可以各自单独校准基准语速和音量了。”"),
+                speakerTitle = "对话试听"
+            )
+        }
+    )
+}
+
+@Composable
+private fun RoleVoiceEditorCard(
+    title: String,
+    roleConfig: RoleVoiceConfig,
+    engineKind: EngineKind,
+    kokoroVoices: List<KokoroVoiceItem>,
+    onUpdate: (RoleVoiceConfig) -> Unit,
+    onPreview: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    SectionCard(title = title) {
+        val currentLabel = if (engineKind == EngineKind.KOKORO_LOCAL) {
+            kokoroVoices.find { it.sid == roleConfig.kokoroSid }?.displayName
+                ?: "Kokoro 音色 #${roleConfig.kokoroSid}"
+        } else {
+            VoiceCatalog.edgeVoices.find { it.shortName == roleConfig.edgeVoice }?.displayName
+                ?: roleConfig.edgeVoice
+        }
+
+        Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { expanded = true },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("当前音色：$currentLabel ▼", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                modifier = Modifier.heightIn(max = 360.dp)
+            ) {
+                if (engineKind == EngineKind.KOKORO_LOCAL) {
+                    kokoroVoices.forEach { item ->
+                        DropdownMenuItem(
+                            text = { Text(item.displayName, fontSize = 13.sp) },
+                            onClick = {
+                                expanded = false
+                                onUpdate(roleConfig.copy(kokoroSid = item.sid))
+                            }
+                        )
+                    }
+                } else {
+                    VoiceCatalog.edgeVoices.forEach { item ->
+                        DropdownMenuItem(
+                            text = { Text("[${item.gender}] ${item.displayName}", fontSize = 13.sp) },
+                            onClick = {
+                                expanded = false
+                                onUpdate(roleConfig.copy(edgeVoice = item.shortName))
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("基准语速校准：${String.format(Locale.US, "%.2f", roleConfig.baseSpeed)}x", fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                FilledTonalButton(
+                    onClick = { onUpdate(roleConfig.copy(baseSpeed = (roleConfig.baseSpeed - 0.05f).coerceIn(0.6f, 1.6f))) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("-0.05", fontSize = 12.sp) }
+                FilledTonalButton(
+                    onClick = { onUpdate(roleConfig.copy(baseSpeed = 1.0f)) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("1.0", fontSize = 12.sp) }
+                FilledTonalButton(
+                    onClick = { onUpdate(roleConfig.copy(baseSpeed = (roleConfig.baseSpeed + 0.05f).coerceIn(0.6f, 1.6f))) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("+0.05", fontSize = 12.sp) }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("基准音量校准：${String.format(Locale.US, "%.2f", roleConfig.baseVolume)}x", fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                FilledTonalButton(
+                    onClick = { onUpdate(roleConfig.copy(baseVolume = (roleConfig.baseVolume - 0.05f).coerceIn(0.4f, 1.8f))) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("-0.05", fontSize = 12.sp) }
+                FilledTonalButton(
+                    onClick = { onUpdate(roleConfig.copy(baseVolume = 1.0f)) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("1.0", fontSize = 12.sp) }
+                FilledTonalButton(
+                    onClick = { onUpdate(roleConfig.copy(baseVolume = (roleConfig.baseVolume + 0.05f).coerceIn(0.4f, 1.8f))) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("+0.05", fontSize = 12.sp) }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onPreview, modifier = Modifier.fillMaxWidth()) {
+            Text("🔔 试听此角色音色")
+        }
+    }
+}
+
+@Composable
+private fun LexiconTab(
+    context: Context,
+    settings: TtsSettings
+) {
+    var newCharName by remember { mutableStateOf("") }
+    var customDictText by remember(settings.customPronunciations) { mutableStateOf(settings.customPronunciations) }
+    var edgeVerText by remember(settings.edgeChromiumVersion) { mutableStateOf(settings.edgeChromiumVersion) }
+
+    SectionCard(title = "🛡️ 酒馆角色名动态词库（物理杜绝「刘涛手/指」）") {
+        Text(
+            "使用酒馆「模式 3：TavernTTS 原生直连」朗读时，酒馆会自动把当前卡角色名同步到这里并写入 C++ 最长匹配词典；你也可以手动添加。",
+            fontSize = 12.5.sp,
+            color = Color(0xFF94A3B8)
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = newCharName,
+                onValueChange = { newCharName = it },
+                placeholder = { Text("输入角色名，如：刘涛、诸铭扬", fontSize = 13.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(onClick = {
+                val n = newCharName.trim()
+                if (n.length >= 2) {
+                    AppPrefs.mergeSyncedCharacters(listOf(n))
+                    newCharName = ""
+                }
+            }) {
+                Text("添加")
+            }
+        }
+        if (settings.characterNames.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "已锁定专有人名 (${settings.characterNames.size})：${settings.characterNames.joinToString("、")}",
+                fontSize = 12.5.sp,
+                color = Color(0xFF38BDF8)
+            )
+            TextButton(onClick = { AppPrefs.update { it.copy(characterNames = emptyList()) } }) {
+                Text("清空角色名单", fontSize = 12.sp, color = Color(0xFFF87171))
+            }
+        }
+    }
+
+    SectionCard(title = "📖 多音字纠偏 & 自定义同音词典") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("启用内置 42 组 AI 小说多音字词典 (摩挲/殷红/屏息等)", fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Switch(
+                checked = settings.enableBuiltinPolyphones,
+                onCheckedChange = { v -> AppPrefs.update { it.copy(enableBuiltinPolyphones = v) } }
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = customDictText,
+            onValueChange = { customDictText = it },
+            label = { Text("自定义读音替换（每行一条 原词=同音字）") },
+            placeholder = { Text("摩挲=摹娑\n某生僻词=同音字") },
+            minLines = 4,
+            maxLines = 8,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = {
+                AppPrefs.update {
+                    it.copy(
+                        customPronunciations = customDictText,
+                        edgeChromiumVersion = edgeVerText.trim().ifBlank { "143.0.3650.75" }
+                    )
+                }
+                Toast.makeText(context, "词典与协议参数已保存并热生效！", Toast.LENGTH_SHORT).show()
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("💾 保存词典并立即更新底层分词器")
+        }
+    }
+
+    SectionCard(title = "☁️ 云端 Edge 协议参数（免重装防失效）") {
+        OutlinedTextField(
+            value = edgeVerText,
+            onValueChange = { edgeVerText = it },
+            label = { Text("Edge Chromium 版本号 (Sec-MS-GEC v2)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun SectionCard(
+    title: String,
+    highlightColor: Color? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(
+                width = 1.dp,
+                color = highlightColor ?: Color(0xFF1E293B),
+                shape = RoundedCornerShape(14.dp)
+            )
+            .padding(14.dp)
+    ) {
+        Text(
+            text = title,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = highlightColor ?: Color(0xFF38BDF8)
+        )
+        Spacer(Modifier.height(10.dp))
+        content()
+    }
+}
+
+private fun queryDisplayName(context: Context, uri: Uri): String? {
+    return try {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}

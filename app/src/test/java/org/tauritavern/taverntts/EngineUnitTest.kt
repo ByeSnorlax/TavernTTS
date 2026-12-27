@@ -1,0 +1,61 @@
+package org.tauritavern.taverntts
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.tauritavern.taverntts.engine.DialogueSegmenter
+import org.tauritavern.taverntts.engine.DynamicLexiconManager
+import org.tauritavern.taverntts.engine.EdgeDrm
+import org.tauritavern.taverntts.engine.SegmentRole
+
+class EngineUnitTest {
+
+    @Test
+    fun edgeDrmV2MatchesUpstreamPythonTestVectors() {
+        assertEquals(
+            "2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2",
+            EdgeDrm.generateSecMsGecV2(1700000000.0)
+        )
+        assertEquals(
+            "F874552C7FD13031-CEC438FFEAD49307DE451F495958B7E8B89B84C29D840C23CC2F23EB7EAD28FE",
+            EdgeDrm.generateSecMsGecV2(1798351600.0)
+        )
+    }
+
+    @Test
+    fun dialogueSegmenterUnwrapsEmphasisQuotesAndPreservesCharacterTags() {
+        val sample = "这不过是一场所谓的“契约”罢了，她轻声说：“<<刘涛>>好，我答应你。”随后转身离开。"
+        val segs = DialogueSegmenter.segment(
+            paragraph = sample,
+            splitDialogue = true,
+            unwrapEmphasisQuotes = true
+        )
+        assertEquals(3, segs.size)
+        assertEquals(SegmentRole.NARRATOR, segs[0].role)
+        assertEquals("这不过是一场所谓的契约罢了，她轻声说：", segs[0].text)
+
+        assertEquals(SegmentRole.CHARACTER, segs[1].role)
+        assertEquals("刘涛", segs[1].speakerName)
+        assertEquals("好，我答应你。", segs[1].text)
+
+        assertEquals(SegmentRole.NARRATOR, segs[2].role)
+        assertEquals("随后转身离开。", segs[2].text)
+    }
+
+    @Test
+    fun dynamicLexiconSynthesizesCharacterNamesAndThirdToneSandhi() {
+        val singles = mapOf(
+            "刘" to listOf("l", "iou", "↗"),
+            "涛" to listOf("t", "au", "→"),
+            "碗" to listOf("u", "an", "↓"),
+            "尔" to listOf("ɚ", "↓")
+        )
+        val liuTao = DynamicLexiconManager.synthesizePhonemesForChineseWord("刘涛", singles)
+        assertEquals(listOf("l", "iou", "↗", "t", "au", "→"), liuTao)
+
+        // Two consecutive Tone-3 ("↓") characters trigger Mandarin 3-3 -> 2-3 ("↗", "↓") sandhi
+        val wanEr = DynamicLexiconManager.synthesizePhonemesForChineseWord("碗尔", singles)
+        assertEquals(listOf("u", "an", "↗", "ɚ", "↓"), wanEr)
+        assertTrue(DynamicLexiconManager.BUILTIN_POLYPHONE_HOMOPHONES.any { it.first == "摩挲" && it.second == "摹娑" })
+    }
+}

@@ -1,0 +1,124 @@
+package org.tauritavern.taverntts.engine
+
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.roundToInt
+
+data class PcmChunk(
+    val pcm16Le: ByteArray,
+    val sampleRate: Int = 24000
+) {
+    val durationMs: Long
+        get() = if (sampleRate <= 0) 0L else (pcm16Le.size.toLong() * 500L) / sampleRate
+}
+
+object PcmAudioUtils {
+    const val TARGET_SAMPLE_RATE = 24000
+
+    fun floatToPcm16Le(samples: FloatArray, gain: Float = 1.0f): ByteArray {
+        val out = ByteArray(samples.size * 2)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        val g = gain.coerceIn(0.05f, 2.5f)
+        for (s in samples) {
+            var v = s * g
+            // Soft knee limiter near +-0.98 to prevent harsh clipping
+            if (v > 0.98f) v = 0.98f + (v - 0.98f) * 0.1f
+            else if (v < -0.98f) v = -0.98f + (v + 0.98f) * 0.1f
+            val clamped = (v.coerceIn(-1.0f, 1.0f) * 32767.0f).roundToInt()
+            bb.putShort(clamped.toShort())
+        }
+        return out
+    }
+
+    fun applyGainToPcm16Le(pcm: ByteArray, gain: Float): ByteArray {
+        if (gain in 0.99f..1.01f) return pcm
+        val count = pcm.size / 2
+        val inBb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        val out = ByteArray(count * 2)
+        val outBb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        val g = gain.coerceIn(0.05f, 2.5f)
+        for (i in 0 until count) {
+            val s = inBb.short.toInt()
+            val scaled = (s * g).roundToInt().coerceIn(-32767, 32767)
+            outBb.putShort(scaled.toShort())
+        }
+        return out
+    }
+
+    fun resampleMono16Le(pcm: ByteArray, srcRate: Int, dstRate: Int): ByteArray {
+        if (srcRate <= 0 || dstRate <= 0 || srcRate == dstRate || pcm.size < 4) return pcm
+        val inCount = pcm.size / 2
+        val inBb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        val inSamples = ShortArray(inCount) { inBb.short }
+        val outCount = ((inCount.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
+        val out = ByteArray(outCount * 2)
+        val outBb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        val ratio = srcRate.toDouble() / dstRate.toDouble()
+        for (i in 0 until outCount) {
+            val pos = i * ratio
+            val idx = pos.toInt().coerceIn(0, inCount - 1)
+            val next = (idx + 1).coerceAtMost(inCount - 1)
+            val frac = pos - idx
+            val interp = (inSamples[idx] * (1.0 - frac) + inSamples[next] * frac).roundToInt()
+            outBb.putShort(interp.coerceIn(-32768, 32767).toShort())
+        }
+        return out
+    }
+
+    fun downmixStereoToMono16Le(stereoPcm: ByteArray): ByteArray {
+        val frames = stereoPcm.size / 4
+        val inBb = ByteBuffer.wrap(stereoPcm).order(ByteOrder.LITTLE_ENDIAN)
+        val out = ByteArray(frames * 2)
+        val outBb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) {
+            val l = inBb.short.toInt()
+            val r = inBb.short.toInt()
+            outBb.putShort(((l + r) / 2).toShort())
+        }
+        return out
+    }
+
+    fun silence16Le(durationMs: Int, sampleRate: Int = TARGET_SAMPLE_RATE): ByteArray {
+        val samples = ((sampleRate.toLong() * durationMs.coerceAtLeast(0)) / 1000L).toInt()
+        return ByteArray(samples * 2)
+    }
+
+    fun concatPcmChunks(chunks: List<PcmChunk>, gapMs: Int = 90): PcmChunk {
+        if (chunks.isEmpty()) return PcmChunk(ByteArray(0), TARGET_SAMPLE_RATE)
+        if (chunks.size == 1) return chunks[0]
+        val rate = chunks[0].sampleRate.takeIf { it > 0 } ?: TARGET_SAMPLE_RATE
+        val gap = silence16Le(gapMs, rate)
+        val bos = ByteArrayOutputStream()
+        chunks.forEachIndexed { index, chunk ->
+            val norm = if (chunk.sampleRate == rate) chunk.pcm16Le
+            else resampleMono16Le(chunk.pcm16Le, chunk.sampleRate, rate)
+            if (norm.isNotEmpty()) {
+                if (index > 0 && gap.isNotEmpty()) bos.write(gap)
+                bos.write(norm)
+            }
+        }
+        return PcmChunk(bos.toByteArray(), rate)
+    }
+
+    fun wrapAsWav(pcm16Le: ByteArray, sampleRate: Int = TARGET_SAMPLE_RATE): ByteArray {
+        val totalDataLen = pcm16Le.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(totalDataLen)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // PCM chunk size
+            putShort(1) // AudioFormat = 1 (PCM)
+            putShort(1) // NumChannels = 1 (Mono)
+            putInt(sampleRate)
+            putInt(byteRate)
+            putShort(2) // BlockAlign
+            putShort(16) // BitsPerSample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(pcm16Le.size)
+        }.array()
+        return header + pcm16Le
+    }
+}
