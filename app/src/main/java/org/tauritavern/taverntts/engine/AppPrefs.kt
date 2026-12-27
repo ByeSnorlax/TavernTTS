@@ -137,7 +137,7 @@ object AppPrefs {
         if (o == null) return RoleVoiceConfig(defSid, defEdge)
         return RoleVoiceConfig(
             kokoroSid = o.optInt("kokoroSid", defSid).coerceAtLeast(0),
-            edgeVoice = o.optString("edgeVoice", defEdge).ifBlank { defEdge },
+            edgeVoice = VoiceCatalog.sanitizeEdgeVoice(o.optString("edgeVoice", defEdge), defEdge),
             baseSpeed = o.optDouble("baseSpeed", 1.0).toFloat().coerceIn(0.5f, 2.0f),
             baseVolume = o.optDouble("baseVolume", 1.0).toFloat().coerceIn(0.2f, 2.0f),
             edgePitchHz = o.optInt("edgePitchHz", 0).coerceIn(-50, 50)

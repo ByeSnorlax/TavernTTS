@@ -37,7 +37,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.tauritavern.taverntts.engine.*
 import org.tauritavern.taverntts.service.PlaybackController
 import org.tauritavern.taverntts.service.PlaybackSnapshot
@@ -215,6 +217,7 @@ private fun TavernTtsMainScreen() {
                 2 -> VoiceAndSpeedTab(
                     context = context,
                     settings = settings,
+                    playback = playback,
                     kokoroVoices = kokoroVoices
                 )
                 3 -> LexiconTab(
@@ -362,7 +365,7 @@ private fun DashboardTab(
                         if (localReady) "✅ 已装模型：${settings.activeModelFolder}（零流量 · 103音色 · 动态角色词典防断词）"
                         else "纯离线零流量，需先在「模型库」下载约 140MB / 348MB 模型包"
                     } else {
-                        "0 元免 Key 微软 Edge 云端母版（晓晓/晓伊/云希等），自带上下文语义理解"
+                        "0 元免 Key 微软 Edge 云端母版（晓晓/晓伊/晓臻/云希等 + 支持双满血晓晓调音），自带上下文语义理解"
                     }
                     Text(desc, fontSize = 12.sp, color = Color(0xFF94A3B8))
                 }
@@ -681,9 +684,62 @@ private fun ModelManagerTab(
 private fun VoiceAndSpeedTab(
     context: Context,
     settings: TtsSettings,
+    playback: PlaybackSnapshot,
     kokoroVoices: List<KokoroVoiceItem>
 ) {
+    val edgeVoices by VoiceCatalog.edgeVoicesFlow.collectAsState()
+    val scope = rememberCoroutineScope()
+    var syncingVoices by remember { mutableStateOf(false) }
+
     SectionCard(title = "🎭 旁白 / 对话分角色设置") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFF0F172A))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "当前配置引擎：${settings.engineKind.label}",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF38BDF8)
+                )
+                if (playback.playing) {
+                    Text(
+                        "🔊 ${playback.title} · ${playback.engineNote}",
+                        fontSize = 11.5.sp,
+                        color = Color(0xFF10B981)
+                    )
+                } else if (!playback.lastError.isNullOrBlank()) {
+                    Text(
+                        "❌ ${playback.lastError}",
+                        fontSize = 11.5.sp,
+                        color = Color(0xFFF87171)
+                    )
+                }
+            }
+            if (playback.playing) {
+                TextButton(onClick = { PlaybackController.stop() }) {
+                    Text("停止", color = Color(0xFFF87171), fontSize = 12.sp)
+                }
+            } else {
+                TextButton(
+                    onClick = {
+                        val nextKind = if (settings.engineKind == EngineKind.EDGE_CLOUD)
+                            EngineKind.KOKORO_LOCAL else EngineKind.EDGE_CLOUD
+                        AppPrefs.update { it.copy(engineKind = nextKind) }
+                    }
+                ) {
+                    Text("切引擎", fontSize = 12.sp)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -706,6 +762,103 @@ private fun VoiceAndSpeedTab(
                 onCheckedChange = { v -> AppPrefs.update { it.copy(unwrapEmphasisQuotes = v) } }
             )
         }
+
+        if (settings.engineKind == EngineKind.EDGE_CLOUD) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "✨ 云端快捷搭档（喜欢晓晓的感情？点「双满血晓晓」即可免导配置拥有两个不同音调的晓晓）：",
+                fontSize = 12.sp,
+                color = Color(0xFF94A3B8)
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilledTonalButton(
+                    onClick = {
+                        AppPrefs.update {
+                            it.copy(
+                                narrator = it.narrator.copy(
+                                    edgeVoice = "zh-CN-XiaoxiaoNeural",
+                                    edgePitchHz = 0,
+                                    baseSpeed = 1.0f
+                                ),
+                                dialogue = it.dialogue.copy(
+                                    edgeVoice = "zh-CN-XiaoxiaoNeural",
+                                    edgePitchHz = 6,
+                                    baseSpeed = 1.04f
+                                )
+                            )
+                        }
+                        Toast.makeText(context, "已配好双满血晓晓：旁白 0Hz + 对话微甜 +6Hz！", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.weight(1.15f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                ) { Text("✨ 双满血晓晓", fontSize = 11.5.sp) }
+
+                OutlinedButton(
+                    onClick = {
+                        AppPrefs.update {
+                            it.copy(
+                                narrator = it.narrator.copy(edgeVoice = "zh-CN-XiaoxiaoNeural", edgePitchHz = 0),
+                                dialogue = it.dialogue.copy(edgeVoice = "zh-CN-XiaoyiNeural", edgePitchHz = 0)
+                            )
+                        }
+                        Toast.makeText(context, "已配好：旁白晓晓 + 对话晓伊", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                ) { Text("晓晓+晓伊", fontSize = 11.5.sp) }
+
+                OutlinedButton(
+                    onClick = {
+                        AppPrefs.update {
+                            it.copy(
+                                narrator = it.narrator.copy(edgeVoice = "zh-CN-XiaoxiaoNeural", edgePitchHz = 0),
+                                dialogue = it.dialogue.copy(edgeVoice = "zh-TW-HsiaoChenNeural", edgePitchHz = 0)
+                            )
+                        }
+                        Toast.makeText(context, "已配好：旁白晓晓 + 对话晓臻(温柔台腔)", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                ) { Text("晓晓+晓臻", fontSize = 11.5.sp) }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    syncingVoices = true
+                    scope.launch {
+                        val res = runCatching {
+                            withContext(Dispatchers.IO) {
+                                EdgeCloudEngine.refreshOfficialVoices(settings.edgeChromiumVersion)
+                            }
+                        }
+                        syncingVoices = false
+                        res.onSuccess { list ->
+                            Toast.makeText(
+                                context,
+                                "✅ 已从微软官方同步 ${list.size} 款可用中文/多语音色",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                "同步失败：${err.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                },
+                enabled = !syncingVoices,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (syncingVoices) "正在连接微软官方同步可用音色..."
+                    else "🔄 从微软官方同步最新可用音色 (当前 ${edgeVoices.size} 款均实测可用)",
+                    fontSize = 12.sp
+                )
+            }
+        }
     }
 
     RoleVoiceEditorCard(
@@ -713,12 +866,17 @@ private fun VoiceAndSpeedTab(
         roleConfig = settings.narrator,
         engineKind = settings.engineKind,
         kokoroVoices = kokoroVoices,
+        edgeVoices = edgeVoices,
         onUpdate = { next -> AppPrefs.update { it.copy(narrator = next) } },
         onPreview = {
-            PlaybackController.startSession(
+            PlaybackController.previewRoleVoice(
                 context = context,
-                chunks = listOf("哑光黑胡桃木房门在身后沉稳合拢，指腹在冰凉的钛金属边框上轻轻摩挲了一下。"),
-                speakerTitle = "旁白试听"
+                roleConfig = settings.narrator,
+                sampleText = "哑光黑胡桃木房门在身后沉稳合拢，指腹在冰凉的钛金属边框上轻轻摩挲了一下。",
+                roleTitle = "旁白音色试听",
+                onErrorMain = { msg ->
+                    Toast.makeText(context, "旁白试听失败：$msg", Toast.LENGTH_LONG).show()
+                }
             )
         }
     )
@@ -728,12 +886,17 @@ private fun VoiceAndSpeedTab(
         roleConfig = settings.dialogue,
         engineKind = settings.engineKind,
         kokoroVoices = kokoroVoices,
+        edgeVoices = edgeVoices,
         onUpdate = { next -> AppPrefs.update { it.copy(dialogue = next) } },
         onPreview = {
-            PlaybackController.startSession(
+            PlaybackController.previewRoleVoice(
                 context = context,
-                chunks = listOf("“你好呀，现在旁白和对话可以各自单独校准基准语速和音量了。”"),
-                speakerTitle = "对话试听"
+                roleConfig = settings.dialogue,
+                sampleText = "你好呀，现在每个云端音色都是微软官方真实声线，再也不会静默跳回同一个声音了。",
+                roleTitle = "对话音色试听",
+                onErrorMain = { msg ->
+                    Toast.makeText(context, "对话试听失败：$msg", Toast.LENGTH_LONG).show()
+                }
             )
         }
     )
@@ -745,6 +908,7 @@ private fun RoleVoiceEditorCard(
     roleConfig: RoleVoiceConfig,
     engineKind: EngineKind,
     kokoroVoices: List<KokoroVoiceItem>,
+    edgeVoices: List<EdgeVoiceItem>,
     onUpdate: (RoleVoiceConfig) -> Unit,
     onPreview: () -> Unit
 ) {
@@ -755,8 +919,8 @@ private fun RoleVoiceEditorCard(
             kokoroVoices.find { it.sid == roleConfig.kokoroSid }?.displayName
                 ?: "Kokoro 音色 #${roleConfig.kokoroSid}"
         } else {
-            VoiceCatalog.edgeVoices.find { it.shortName == roleConfig.edgeVoice }?.displayName
-                ?: roleConfig.edgeVoice
+            val safeId = VoiceCatalog.sanitizeEdgeVoice(roleConfig.edgeVoice, "zh-CN-XiaoxiaoNeural")
+            edgeVoices.find { it.shortName == safeId }?.displayName ?: safeId
         }
 
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -782,7 +946,7 @@ private fun RoleVoiceEditorCard(
                         )
                     }
                 } else {
-                    VoiceCatalog.edgeVoices.forEach { item ->
+                    edgeVoices.forEach { item ->
                         DropdownMenuItem(
                             text = { Text("[${item.gender}] ${item.displayName}", fontSize = 13.sp) },
                             onClick = {
@@ -838,6 +1002,32 @@ private fun RoleVoiceEditorCard(
                     onClick = { onUpdate(roleConfig.copy(baseVolume = (roleConfig.baseVolume + 0.05f).coerceIn(0.4f, 1.8f))) },
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
                 ) { Text("+0.05", fontSize = 12.sp) }
+            }
+        }
+
+        if (engineKind == EngineKind.EDGE_CLOUD) {
+            Spacer(Modifier.height(6.dp))
+            val pitchDisp = if (roleConfig.edgePitchHz >= 0) "+${roleConfig.edgePitchHz}Hz" else "${roleConfig.edgePitchHz}Hz"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("云端音调微调：$pitchDisp", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    FilledTonalButton(
+                        onClick = { onUpdate(roleConfig.copy(edgePitchHz = (roleConfig.edgePitchHz - 2).coerceIn(-24, 24))) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) { Text("-2Hz", fontSize = 12.sp) }
+                    FilledTonalButton(
+                        onClick = { onUpdate(roleConfig.copy(edgePitchHz = 0)) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) { Text("0Hz", fontSize = 12.sp) }
+                    FilledTonalButton(
+                        onClick = { onUpdate(roleConfig.copy(edgePitchHz = (roleConfig.edgePitchHz + 2).coerceIn(-24, 24))) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    ) { Text("+2Hz", fontSize = 12.sp) }
+                }
             }
         }
 

@@ -86,4 +86,35 @@ class EngineUnitTest {
         assertTrue(pieces.any { it.contains("刘涛") })
         assertTrue(pieces.any { it.contains("诸铭扬") })
     }
+
+    @Test
+    fun edgeCanonicalVoiceFormattingAndCatalogSanitization() {
+        assertEquals(
+            "Microsoft Server Speech Text to Speech Voice (zh-CN, XiaoxiaoNeural)",
+            org.tauritavern.taverntts.engine.EdgeCloudEngine.formatCanonicalVoiceName("zh-CN-XiaoxiaoNeural")
+        )
+        assertEquals(
+            "Microsoft Server Speech Text to Speech Voice (zh-CN-liaoning, XiaobeiNeural)",
+            org.tauritavern.taverntts.engine.EdgeCloudEngine.formatCanonicalVoiceName("zh-CN-liaoning-XiaobeiNeural")
+        )
+        assertEquals(
+            "Microsoft Server Speech Text to Speech Voice (zh-TW, HsiaoChenNeural)",
+            org.tauritavern.taverntts.engine.EdgeCloudEngine.formatCanonicalVoiceName("zh-TW-HsiaoChenNeural")
+        )
+        assertEquals(
+            "Microsoft Server Speech Text to Speech Voice (en-US, AvaMultilingualNeural)",
+            org.tauritavern.taverntts.engine.EdgeCloudEngine.formatCanonicalVoiceName("en-US-AvaMultilingualNeural")
+        )
+
+        val catalogIds = org.tauritavern.taverntts.engine.VoiceCatalog.edgeVoices.map { it.shortName }.toSet()
+        assertTrue(catalogIds.contains("zh-CN-XiaoxiaoNeural"))
+        assertTrue(catalogIds.contains("zh-CN-XiaoyiNeural"))
+        assertTrue(catalogIds.contains("zh-TW-HsiaoChenNeural"))
+        assertTrue(catalogIds.intersect(org.tauritavern.taverntts.engine.VoiceCatalog.REMOVED_AZURE_ONLY_VOICES).isEmpty())
+
+        assertEquals(
+            "zh-CN-XiaoyiNeural",
+            org.tauritavern.taverntts.engine.VoiceCatalog.sanitizeEdgeVoice("zh-CN-XiaomengNeural", "zh-CN-XiaoyiNeural")
+        )
+    }
 }

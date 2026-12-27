@@ -8,13 +8,15 @@ data class SynthesisSubTask(
     val roleConfig: RoleVoiceConfig,
     val finalSpeed: Float,
     val finalVol: Float,
-    val pauseAfterMs: Int
+    val pauseAfterMs: Int,
+    val allowFallback: Boolean = true
 )
 
 /**
  * Unified paragraph synthesizer supporting BOTH:
  * - Streaming sub-clause synthesis ([buildSubTasks] + [executeSubTask]) so the first 15-char clause
  *   plays out in ~0.35s while remaining clauses synthesize concurrently in the background;
+ * - Direct single-role voice preview ([buildRolePreviewSubTasks]) with zero silent fallback;
  * - Whole-paragraph synthesis ([synthesizeParagraph]) for Android System `TextToSpeechService` & `/forward`.
  */
 object DualEngineSynthesizer {
@@ -28,7 +30,8 @@ object DualEngineSynthesizer {
         context: Context,
         paragraph: String,
         speedOverride: Float? = null,
-        settings: TtsSettings = AppPrefs.current
+        settings: TtsSettings = AppPrefs.current,
+        allowFallback: Boolean = true
     ): List<SynthesisSubTask> {
         val segments = DialogueSegmenter.segment(
             paragraph = paragraph,
@@ -48,26 +51,62 @@ object DualEngineSynthesizer {
 
         for (seg in segments) {
             val roleCfg = resolveRoleConfig(seg, settings)
-            val finalSpeed = (globalSpeed * roleCfg.baseSpeed).coerceIn(0.35f, 4.0f)
-            val finalVol = roleCfg.baseVolume.coerceIn(0.2f, 2.2f)
-
-            if (settings.engineKind == EngineKind.KOKORO_LOCAL) {
-                val clauses = DynamicLexiconManager.splitForKokoroStreaming(seg.text, settings)
-                clauses.forEachIndexed { idx, clause ->
-                    val endPause = when {
-                        idx == clauses.lastIndex -> 95
-                        clause.endsWith("。") || clause.endsWith("！") || clause.endsWith("？") ||
-                            clause.endsWith("!") || clause.endsWith("?") || clause.endsWith("；") -> 110
-                        else -> 45
-                    }
-                    tasks.add(SynthesisSubTask(clause, roleCfg, finalSpeed, finalVol, endPause))
-                }
-            } else {
-                // Edge Cloud handles full VoiceSegment (~100-250 chars) in ~0.4s with rich cross-sentence prosody
-                tasks.add(SynthesisSubTask(seg.text, roleCfg, finalSpeed, finalVol, 95))
-            }
+            appendRoleTasks(tasks, seg.text, roleCfg, globalSpeed, settings, allowFallback)
         }
         return tasks
+    }
+
+    /**
+     * Builds preview sub-tasks locked directly to [roleConfig] (ignoring quote splitting and
+     * disabling silent local fallback so the user hears the exact selected Cloud/Local voice or
+     * sees the real error immediately).
+     */
+    fun buildRolePreviewSubTasks(
+        context: Context,
+        sampleText: String,
+        roleConfig: RoleVoiceConfig,
+        settings: TtsSettings = AppPrefs.current
+    ): List<SynthesisSubTask> {
+        val clean = sampleText.trim().trim('“', '”', '"', '「', '」')
+        if (clean.isEmpty()) return emptyList()
+
+        if (settings.engineKind == EngineKind.KOKORO_LOCAL) {
+            ModelRepository.resolveModelDir(context, settings.activeModelFolder)?.let {
+                DynamicLexiconManager.ensureBaseLexiconIndexed(it)
+            }
+        }
+
+        val globalSpeed = settings.globalSpeed.coerceIn(0.4f, 3.8f)
+        val tasks = ArrayList<SynthesisSubTask>(4)
+        appendRoleTasks(tasks, clean, roleConfig, globalSpeed, settings, allowFallback = false)
+        return tasks
+    }
+
+    private fun appendRoleTasks(
+        tasks: MutableList<SynthesisSubTask>,
+        rawText: String,
+        roleCfg: RoleVoiceConfig,
+        globalSpeed: Float,
+        settings: TtsSettings,
+        allowFallback: Boolean
+    ) {
+        val finalSpeed = (globalSpeed * roleCfg.baseSpeed).coerceIn(0.35f, 4.0f)
+        val finalVol = roleCfg.baseVolume.coerceIn(0.2f, 2.2f)
+
+        if (settings.engineKind == EngineKind.KOKORO_LOCAL) {
+            val clauses = DynamicLexiconManager.splitForKokoroStreaming(rawText, settings)
+            clauses.forEachIndexed { idx, clause ->
+                val endPause = when {
+                    idx == clauses.lastIndex -> 95
+                    clause.endsWith("。") || clause.endsWith("！") || clause.endsWith("？") ||
+                        clause.endsWith("!") || clause.endsWith("?") || clause.endsWith("；") -> 110
+                    else -> 45
+                }
+                tasks.add(SynthesisSubTask(clause, roleCfg, finalSpeed, finalVol, endPause, allowFallback))
+            }
+        } else {
+            tasks.add(SynthesisSubTask(rawText, roleCfg, finalSpeed, finalVol, 95, allowFallback))
+        }
     }
 
     fun executeSubTask(
@@ -77,7 +116,7 @@ object DualEngineSynthesizer {
     ): PcmChunk {
         return when (settings.engineKind) {
             EngineKind.KOKORO_LOCAL -> {
-                lastEngineUsedNote = "本地离线 Kokoro"
+                lastEngineUsedNote = "本地离线 Kokoro (#${task.roleConfig.kokoroSid})"
                 KokoroLocalEngine.synthesize(
                     context = context,
                     text = task.text,
@@ -89,22 +128,38 @@ object DualEngineSynthesizer {
             }
             EngineKind.EDGE_CLOUD -> {
                 val cloudText = DynamicLexiconManager.applyCloudTextPronunciations(task.text, settings)
+                val safeVoice = VoiceCatalog.sanitizeEdgeVoice(
+                    task.roleConfig.edgeVoice,
+                    "zh-CN-XiaoxiaoNeural"
+                )
                 try {
                     val c = EdgeCloudEngine.synthesize(
                         context = context,
                         text = cloudText,
-                        voiceName = task.roleConfig.edgeVoice,
+                        voiceName = safeVoice,
                         speedMultiplier = task.finalSpeed,
                         volumeGain = task.finalVol,
                         pitchHz = task.roleConfig.edgePitchHz,
                         chromiumVersion = settings.edgeChromiumVersion
                     )
-                    lastEngineUsedNote = "云端满血 (${task.roleConfig.edgeVoice.removePrefix("zh-CN-").removeSuffix("Neural")})"
+                    val pitchTag = when {
+                        task.roleConfig.edgePitchHz > 0 -> " +${task.roleConfig.edgePitchHz}Hz"
+                        task.roleConfig.edgePitchHz < 0 -> " ${task.roleConfig.edgePitchHz}Hz"
+                        else -> ""
+                    }
+                    lastEngineUsedNote = "云端满血 (${VoiceCatalog.shortEdgeLabel(safeVoice)}$pitchTag)"
                     c
+                } catch (unsupportedErr: EdgeCloudEngine.EdgeVoiceUnsupportedException) {
+                    // Never mask an unsupported voice configuration by playing Kokoro silently!
+                    throw unsupportedErr
                 } catch (cloudErr: Throwable) {
                     Log.w(TAG, "Edge cloud synthesis failed: ${cloudErr.message}")
-                    if (settings.cloudAutoFallbackLocal && KokoroLocalEngine.isModelInstalled(context, settings.activeModelFolder)) {
-                        lastEngineUsedNote = "云端断网 -> 已降级本地 Kokoro"
+                    if (
+                        task.allowFallback &&
+                        settings.cloudAutoFallbackLocal &&
+                        KokoroLocalEngine.isModelInstalled(context, settings.activeModelFolder)
+                    ) {
+                        lastEngineUsedNote = "⚠️ 云端断网 -> 已降级本地 Kokoro"
                         KokoroLocalEngine.synthesize(
                             context = context,
                             text = task.text,

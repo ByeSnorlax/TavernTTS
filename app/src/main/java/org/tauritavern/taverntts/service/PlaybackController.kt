@@ -24,11 +24,14 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.tauritavern.taverntts.engine.AppPrefs
 import org.tauritavern.taverntts.engine.DualEngineSynthesizer
 import org.tauritavern.taverntts.engine.PcmAudioUtils
 import org.tauritavern.taverntts.engine.PcmChunk
+import org.tauritavern.taverntts.engine.RoleVoiceConfig
+import org.tauritavern.taverntts.engine.SynthesisSubTask
 
 data class PlaybackSnapshot(
     val sessionId: Long = 0L,
@@ -159,6 +162,62 @@ object PlaybackController {
         requestAudioFocus(context)
         emitState()
         launchPlaybackLoop(context.applicationContext, sid, safeStart)
+    }
+
+    /**
+     * Dedicated single-role voice preview: synthesizes [sampleText] directly with [roleConfig]
+     * (never rerouted by [org.tauritavern.taverntts.engine.DialogueSegmenter] and never silently
+     * downgraded from Edge Cloud to local Kokoro).
+     */
+    fun previewRoleVoice(
+        context: Context,
+        roleConfig: RoleVoiceConfig,
+        sampleText: String,
+        roleTitle: String,
+        onErrorMain: ((String) -> Unit)? = null
+    ) {
+        init(context)
+        val clean = sampleText.trim()
+        if (clean.isEmpty()) return
+
+        val sid: Long
+        synchronized(lock) {
+            cancelLocked()
+            sid = ++sessionCounter
+            chunksList = listOf(clean)
+            speedOverride = null
+            _snapshot.value = PlaybackSnapshot(
+                sessionId = sid,
+                playing = true,
+                paused = false,
+                synthesizing = true,
+                mesId = null,
+                title = roleTitle,
+                currentText = clean,
+                chunkIndex = 0,
+                totalChunks = 1,
+                speed = AppPrefs.current.globalSpeed,
+                engineNote = AppPrefs.current.engineKind.label,
+                lastError = null
+            )
+        }
+
+        TavernPlaybackService.ensureRunning(context)
+        requestAudioFocus(context)
+        emitState()
+
+        val appCtx = context.applicationContext
+        val job = scope.launch {
+            val settings = AppPrefs.current
+            val tasks = DualEngineSynthesizer.buildRolePreviewSubTasks(appCtx, clean, roleConfig, settings)
+            val ok = streamTasksToAudioTrack(appCtx, sid, tasks, settings, onErrorMain)
+            if (ok && isSessionCurrent(sid)) {
+                stop(floorFinished = true)
+            }
+        }
+        synchronized(lock) {
+            if (isSessionCurrent(sid)) playJob = job else job.cancel()
+        }
     }
 
     fun pause() {
@@ -321,9 +380,19 @@ object PlaybackController {
         sid: Long,
         paragraph: String,
         spd: Float?
-    ): Boolean = coroutineScope {
+    ): Boolean {
         val settings = AppPrefs.current
         val tasks = DualEngineSynthesizer.buildSubTasks(context, paragraph, spd, settings)
+        return streamTasksToAudioTrack(context, sid, tasks, settings, onErrorMain = null)
+    }
+
+    private suspend fun streamTasksToAudioTrack(
+        context: Context,
+        sid: Long,
+        tasks: List<SynthesisSubTask>,
+        settings: org.tauritavern.taverntts.engine.TtsSettings,
+        onErrorMain: ((String) -> Unit)?
+    ): Boolean = coroutineScope {
         if (tasks.isEmpty()) return@coroutineScope true
 
         val channel = Channel<Result<Pair<PcmChunk, Int>>>(capacity = 3)
@@ -364,17 +433,21 @@ object PlaybackController {
                 val (rawChunk, pauseAfterMs) = item.getOrElse { err ->
                     Log.e(TAG, "Streaming sub-clause synthesis error", err)
                     producer.cancel()
+                    val msg = err.message ?: "语音合成失败"
                     synchronized(lock) {
                         if (isSessionCurrent(sid)) {
                             _snapshot.value = _snapshot.value.copy(
                                 playing = false,
                                 paused = false,
                                 synthesizing = false,
-                                lastError = err.message ?: "语音合成失败"
+                                lastError = msg
                             )
                         }
                     }
                     emitState()
+                    if (onErrorMain != null) {
+                        withContext(Dispatchers.Main) { onErrorMain(msg) }
+                    }
                     return@coroutineScope false
                 }
 

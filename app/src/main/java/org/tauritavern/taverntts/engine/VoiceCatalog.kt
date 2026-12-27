@@ -1,5 +1,8 @@
 package org.tauritavern.taverntts.engine
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.io.RandomAccessFile
 
@@ -17,21 +20,73 @@ data class EdgeVoiceItem(
 )
 
 object VoiceCatalog {
-    val edgeVoices: List<EdgeVoiceItem> = listOf(
-        EdgeVoiceItem("zh-CN-XiaoxiaoNeural", "晓晓 (温暖有感情 · 旁白首选)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaoyiNeural", "晓伊 (清亮灵动 · 对话推荐)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaohanNeural", "晓涵 (温婉知性)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaomengNeural", "晓梦 (柔和梦幻)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaomoNeural", "晓墨 (沉静叙事)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaorouNeural", "晓柔 (轻柔细腻)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaochenNeural", "晓辰 (自然口语)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaoshuangNeural", "晓双 (少女清脆)", "女声"),
-        EdgeVoiceItem("zh-CN-XiaoxuanNeural", "晓萱 (御姐冷冽)", "女声"),
-        EdgeVoiceItem("zh-CN-YunxiNeural", "云希 (青年男声 · 阳光沉稳)", "男声"),
-        EdgeVoiceItem("zh-CN-YunjianNeural", "云健 (磁性低沉 · 叙事男声)", "男声"),
-        EdgeVoiceItem("zh-CN-YunyangNeural", "云扬 (播音温润男声)", "男声"),
-        EdgeVoiceItem("zh-CN-YunxiaNeural", "云夏 (少年清朗)", "男声")
+    /**
+     * Azure Speech Studio paid-only voices that are NOT hosted on Microsoft's free Edge ReadAloud
+     * endpoint (`speech.platform.bing.com` closes with WebSocket 1007). Any legacy saved config
+     * referencing these IDs is automatically migrated to a verified ReadAloud voice.
+     */
+    val REMOVED_AZURE_ONLY_VOICES: Set<String> = setOf(
+        "zh-CN-XiaohanNeural",
+        "zh-CN-XiaomengNeural",
+        "zh-CN-XiaomoNeural",
+        "zh-CN-XiaorouNeural",
+        "zh-CN-XiaochenNeural",
+        "zh-CN-XiaoshuangNeural",
+        "zh-CN-XiaoxuanNeural"
     )
+
+    /**
+     * 100% live-verified Microsoft Edge ReadAloud free voices (`voices/list`), all supporting
+     * Simplified Chinese synthesis cleanly with distinct timbres.
+     */
+    val defaultEdgeVoices: List<EdgeVoiceItem> = listOf(
+        EdgeVoiceItem("zh-CN-XiaoxiaoNeural", "晓晓 (温暖细腻 · 最有感情主力/双晓晓首选)", "女声"),
+        EdgeVoiceItem("zh-CN-XiaoyiNeural", "晓伊 (清亮灵动 · 少女对白推荐)", "女声"),
+        EdgeVoiceItem("zh-TW-HsiaoChenNeural", "晓臻 (温柔软糯 · 台湾国语女声·读简体极自然)", "女声"),
+        EdgeVoiceItem("zh-TW-HsiaoYuNeural", "晓雨 (清澈甜美 · 台湾国语女声)", "女声"),
+        EdgeVoiceItem("zh-CN-liaoning-XiaobeiNeural", "晓北 (爽朗幽默 · 东北特色女声)", "女声"),
+        EdgeVoiceItem("zh-CN-shaanxi-XiaoniNeural", "晓妮 (明亮俏皮 · 陕西特色女声)", "女声"),
+        EdgeVoiceItem("zh-CN-YunxiNeural", "云希 (阳光沉稳 · 青年男主首选)", "男声"),
+        EdgeVoiceItem("zh-CN-YunjianNeural", "云健 (磁性低沉 · 成熟叙事男声)", "男声"),
+        EdgeVoiceItem("zh-CN-YunyangNeural", "云扬 (温润专业 · 播音男声)", "男声"),
+        EdgeVoiceItem("zh-CN-YunxiaNeural", "云夏 (少年清朗 · 少年感男声)", "男声"),
+        EdgeVoiceItem("zh-TW-YunJheNeural", "云哲 (温润儒雅 · 台湾国语男声)", "男声"),
+        EdgeVoiceItem("zh-HK-HiuMaanNeural", "晓曼 (粤语自然女声)", "粤语女"),
+        EdgeVoiceItem("zh-HK-HiuGaaiNeural", "晓佳 (粤语清亮女声)", "粤语女"),
+        EdgeVoiceItem("zh-HK-WanLungNeural", "云龙 (粤语沉稳男声)", "粤语男"),
+        EdgeVoiceItem("en-US-AvaMultilingualNeural", "Ava (微软跨语种柔和女声 · 支持中英混读)", "多语女"),
+        EdgeVoiceItem("en-US-EmmaMultilingualNeural", "Emma (微软跨语种温暖女声 · 支持中英混读)", "多语女")
+    )
+
+    private val _edgeVoicesFlow = MutableStateFlow(defaultEdgeVoices)
+    val edgeVoicesFlow: StateFlow<List<EdgeVoiceItem>> = _edgeVoicesFlow.asStateFlow()
+
+    val edgeVoices: List<EdgeVoiceItem>
+        get() = _edgeVoicesFlow.value
+
+    fun updateOnlineEdgeVoices(voices: List<EdgeVoiceItem>) {
+        if (voices.isNotEmpty()) {
+            _edgeVoicesFlow.value = voices
+        }
+    }
+
+    fun sanitizeEdgeVoice(voice: String?, fallback: String): String {
+        val v = voice?.trim().orEmpty()
+        return if (v.isEmpty() || v in REMOVED_AZURE_ONLY_VOICES) fallback else v
+    }
+
+    fun shortEdgeLabel(shortName: String): String {
+        val item = _edgeVoicesFlow.value.find { it.shortName == shortName }
+            ?: defaultEdgeVoices.find { it.shortName == shortName }
+        if (item != null) {
+            return item.displayName.substringBefore(" (").trim()
+        }
+        return shortName
+            .removePrefix("zh-CN-")
+            .removePrefix("zh-TW-")
+            .removePrefix("zh-HK-")
+            .removeSuffix("Neural")
+    }
 
     // Exact default 103-speaker table of kokoro-multi-lang-v1_1 (sid 0..102)
     private val defaultV11Codes: List<String> = listOf(
