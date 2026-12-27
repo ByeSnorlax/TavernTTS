@@ -139,7 +139,36 @@ class EngineUnitTest {
         assertEquals(para, leadClauses.joinToString(""))
 
         val followClauses = DynamicLexiconManager.splitForEdgeStreaming(para, isLeadSegment = false)
-        assertEquals(2, followClauses.size)
+        // <= 140-char non-lead segment stays whole in one neural turn for native cross-sentence flow
+        assertEquals(1, followClauses.size)
         assertEquals(para, followClauses.joinToString(""))
+    }
+
+    @Test
+    fun outerDeadSilenceTrimmerStripsEncoderPaddingWithoutTouchingInteriorSpeech() {
+        val sr = 24000
+        // 200ms dead head silence + 100ms speech (with a 30ms quiet interior valley) + 350ms dead tail silence
+        val headDead = ShortArray(sr / 5) { 10 }
+        val active1 = ShortArray(sr / 20) { 4200 }
+        val interiorValley = ShortArray((sr * 30) / 1000) { 0 }
+        val active2 = ShortArray(sr / 20) { -3800 }
+        val tailDead = ShortArray((sr * 350) / 1000) { -15 }
+        val allSamples = headDead + active1 + interiorValley + active2 + tailDead
+
+        val rawBytes = ByteArray(allSamples.size * 2)
+        java.nio.ByteBuffer.wrap(rawBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            allSamples.forEach { putShort(it) }
+        }
+
+        val trimmed = org.tauritavern.taverntts.engine.PcmAudioUtils.trimOuterDeadSilence16Le(
+            pcm = rawBytes,
+            sampleRate = sr,
+            thresholdAbs = 140,
+            keepLeadMs = 10,
+            keepTailMs = 18
+        )
+        val trimmedSamples = trimmed.size / 2
+        // Expected: 10ms lead (240) + 50ms active1 (1200) + 30ms interiorValley (720) + 50ms active2 (1200) + 18ms tail (432) = 3792 samples
+        assertEquals(3792, trimmedSamples)
     }
 }

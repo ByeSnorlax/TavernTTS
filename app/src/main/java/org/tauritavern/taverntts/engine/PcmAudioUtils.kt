@@ -84,6 +84,85 @@ object PcmAudioUtils {
         return ByteArray(samples * 2)
     }
 
+    /**
+     * Strips dead encoder/turn zero-padding at the very head and tail of a 16-bit LE mono PCM
+     * slice (`abs(sample) <= thresholdAbs`, default -47.4 dBFS) while keeping a natural onset/release
+     * safety margin ([keepLeadMs], [keepTailMs]) and never touching any interior speech sample.
+     *
+     * Eliminates the ~400-500ms variable MP3 head+tail dead padding from Edge turns so inter-turn
+     * and inter-paragraph transitions sound indistinguishable from intra-paragraph sentences.
+     */
+    fun trimOuterDeadSilence16Le(
+        pcm: ByteArray,
+        sampleRate: Int = TARGET_SAMPLE_RATE,
+        thresholdAbs: Int = 140,
+        keepLeadMs: Int = 10,
+        keepTailMs: Int = 18
+    ): ByteArray {
+        val totalSamples = pcm.size / 2
+        if (totalSamples < 8 || sampleRate <= 0) return pcm
+
+        fun sampleAt(idx: Int): Int {
+            val lo = pcm[idx * 2].toInt() and 0xFF
+            val hi = pcm[idx * 2 + 1].toInt()
+            return (hi shl 8) or lo
+        }
+
+        var firstActive = -1
+        for (i in 0 until totalSamples) {
+            if (kotlin.math.abs(sampleAt(i)) > thresholdAbs) {
+                firstActive = i
+                break
+            }
+        }
+        if (firstActive < 0) return ByteArray(0)
+
+        var lastActive = firstActive
+        for (i in (totalSamples - 1) downTo firstActive) {
+            if (kotlin.math.abs(sampleAt(i)) > thresholdAbs) {
+                lastActive = i
+                break
+            }
+        }
+
+        val leadSamples = ((sampleRate.toLong() * keepLeadMs.coerceAtLeast(0)) / 1000L).toInt()
+        val tailSamples = ((sampleRate.toLong() * keepTailMs.coerceAtLeast(0)) / 1000L).toInt()
+        val startSample = (firstActive - leadSamples).coerceAtLeast(0)
+        val endSampleExclusive = (lastActive + 1 + tailSamples).coerceAtMost(totalSamples)
+
+        if (startSample == 0 && endSampleExclusive == totalSamples) return pcm
+
+        val out = pcm.copyOfRange(startSample * 2, endSampleExclusive * 2)
+        val outSamples = endSampleExclusive - startSample
+
+        // Micro-fade outer silent margin edges (strictly outside firstActive..lastActive) to prevent DC click
+        val activeStartInOut = firstActive - startSample
+        if (startSample > 0 && activeStartInOut > 4) {
+            val fadeInLen = minOf(activeStartInOut, (sampleRate * 4) / 1000).coerceAtLeast(1)
+            for (i in 0 until fadeInLen) {
+                val s = ((out[i * 2 + 1].toInt() shl 8) or (out[i * 2].toInt() and 0xFF))
+                val scaled = ((s * i) / fadeInLen).toShort()
+                out[i * 2] = (scaled.toInt() and 0xFF).toByte()
+                out[i * 2 + 1] = ((scaled.toInt() shr 8) and 0xFF).toByte()
+            }
+        }
+        val activeEndInOut = (lastActive - startSample) + 1
+        val silentTailInOut = outSamples - activeEndInOut
+        if (endSampleExclusive < totalSamples && silentTailInOut > 4) {
+            val fadeOutLen = minOf(silentTailInOut, (sampleRate * 6) / 1000).coerceAtLeast(1)
+            val fadeStart = outSamples - fadeOutLen
+            for (i in 0 until fadeOutLen) {
+                val idx = fadeStart + i
+                val s = ((out[idx * 2 + 1].toInt() shl 8) or (out[idx * 2].toInt() and 0xFF))
+                val remain = fadeOutLen - 1 - i
+                val scaled = ((s * remain) / fadeOutLen).toShort()
+                out[idx * 2] = (scaled.toInt() and 0xFF).toByte()
+                out[idx * 2 + 1] = ((scaled.toInt() shr 8) and 0xFF).toByte()
+            }
+        }
+        return out
+    }
+
     fun concatPcmChunks(chunks: List<PcmChunk>, gapMs: Int = 90): PcmChunk {
         if (chunks.isEmpty()) return PcmChunk(ByteArray(0), TARGET_SAMPLE_RATE)
         if (chunks.size == 1) return chunks[0]

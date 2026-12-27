@@ -282,6 +282,12 @@ object DynamicLexiconManager {
         val clean = text.trim()
         if (clean.isEmpty()) return emptyList()
 
+        // Non-lead segments are already prefetched 15-30s ahead in the background: if <= 140 chars,
+        // keep the entire segment in one Edge neural turn for 100% native cross-sentence flow!
+        if (!isLeadSegment && clean.length <= 140) {
+            return listOf(clean)
+        }
+
         val rawSentences = Regex("""[^。！？!?；;…]+(?:[。！？!?；;…]+[”」』’"）)】》]*)?""")
             .findAll(clean)
             .map { it.value.trim() }
@@ -303,8 +309,8 @@ object DynamicLexiconManager {
                 }
             }
 
-            while (working.length > 88) {
-                val midCut = findNaturalCommaCut(working, minPos = 32, maxPos = 68)
+            while (working.length > 95) {
+                val midCut = findNaturalCommaCut(working, minPos = 35, maxPos = 72)
                 if (midCut > 0 && working.length - midCut >= 8) {
                     out.add(working.substring(0, midCut).trim())
                     working = working.substring(midCut).trim()
@@ -314,7 +320,7 @@ object DynamicLexiconManager {
             }
 
             if (working.isNotEmpty()) {
-                if (working.length < 6 && out.isNotEmpty() && out.last().length <= 72) {
+                if (working.length < 6 && out.isNotEmpty() && out.last().length <= 80) {
                     out[out.lastIndex] = out.last() + working
                 } else {
                     out.add(working)

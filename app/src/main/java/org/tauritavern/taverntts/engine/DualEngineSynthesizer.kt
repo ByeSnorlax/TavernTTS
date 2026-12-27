@@ -139,27 +139,31 @@ object DualEngineSynthesizer {
     ) {
         val finalSpeed = (globalSpeed * roleCfg.baseSpeed).coerceIn(0.35f, 4.0f)
         val finalVol = roleCfg.baseVolume.coerceIn(0.2f, 2.2f)
+        val speedScale = finalSpeed.coerceIn(0.75f, 2.4f)
 
         if (settings.engineKind == EngineKind.KOKORO_LOCAL) {
             val clauses = DynamicLexiconManager.splitForKokoroStreaming(rawText, settings)
             clauses.forEachIndexed { idx, clause ->
-                val endPause = when {
-                    idx == clauses.lastIndex -> 90
-                    clause.endsWith("。") || clause.endsWith("！") || clause.endsWith("？") ||
-                        clause.endsWith("!") || clause.endsWith("?") || clause.endsWith("；") -> 105
-                    else -> 40
+                val baseMs = when {
+                    clause.endsWith("，") || clause.endsWith(",") || clause.endsWith("、") ||
+                        clause.endsWith("：") || clause.endsWith(":") -> 80f
+                    idx == clauses.lastIndex -> 145f
+                    else -> 145f
                 }
+                val endPause = (baseMs / speedScale).toInt().coerceIn(30, 190)
                 tasks.add(SynthesisSubTask(clause, roleCfg, finalSpeed, finalVol, endPause, allowFallback))
             }
         } else {
             val clauses = DynamicLexiconManager.splitForEdgeStreaming(rawText, isLeadSegment)
-            clauses.forEachIndexed { idx, clause ->
-                val endPause = when {
-                    idx == clauses.lastIndex -> 80
+            clauses.forEach { clause ->
+                // After trimming outer dead MP3 zero-padding (keeping 10ms head + 18ms tail = 28ms),
+                // use the exact same tight speed-scaled breath (~145ms / speed) for both intra-paragraph
+                // sentence breaks AND inter-paragraph breaks so transitions are completely imperceptible!
+                val baseMs = if (
                     clause.endsWith("，") || clause.endsWith(",") || clause.endsWith("、") ||
-                        clause.endsWith("：") || clause.endsWith(":") -> 25
-                    else -> 65
-                }
+                    clause.endsWith("：") || clause.endsWith(":")
+                ) 75f else 145f
+                val endPause = (baseMs / speedScale).toInt().coerceIn(25, 185)
                 tasks.add(SynthesisSubTask(clause, roleCfg, finalSpeed, finalVol, endPause, allowFallback))
             }
         }
@@ -242,9 +246,10 @@ object DualEngineSynthesizer {
         val parts = ArrayList<PcmChunk>(tasks.size)
         for (t in tasks) {
             val c = executeSubTask(context, t, settings)
-            if (c.pcm16Le.isNotEmpty()) {
+            val trimmed = PcmAudioUtils.trimOuterDeadSilence16Le(c.pcm16Le, c.sampleRate)
+            if (trimmed.isNotEmpty()) {
                 val pad = PcmAudioUtils.silence16Le(t.pauseAfterMs, c.sampleRate)
-                parts.add(PcmChunk(c.pcm16Le + pad, c.sampleRate))
+                parts.add(PcmChunk(trimmed + pad, c.sampleRate))
             }
         }
         return PcmAudioUtils.concatPcmChunks(parts, gapMs = 0)

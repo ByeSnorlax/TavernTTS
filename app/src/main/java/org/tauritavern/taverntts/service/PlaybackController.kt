@@ -99,6 +99,13 @@ object PlaybackController {
         val engineNote: String
     )
 
+    private data class ParagraphCue(
+        val startFrame: Long,
+        val paragraphIndex: Int,
+        val paragraphText: String,
+        val engineNote: String
+    )
+
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
@@ -384,7 +391,7 @@ object PlaybackController {
 
         val concurrency = if (settings.engineKind == EngineKind.EDGE_CLOUD) 2 else 1
         val semaphore = Semaphore(concurrency)
-        val readyChannel = Channel<Deferred<Result<SynthesizedSlice>>>(capacity = 5)
+        val readyChannel = Channel<Deferred<Result<SynthesizedSlice>>>(capacity = 8)
         val sr = PcmAudioUtils.TARGET_SAMPLE_RATE
 
         val producer = launch(Dispatchers.IO) {
@@ -410,7 +417,6 @@ object PlaybackController {
 
                         val isFirst = (sIdx == 0)
                         val isLast = (sIdx == subTasks.lastIndex)
-                        val pauseMs = if (isLast) 150 else task.pauseAfterMs
 
                         val deferred = async(Dispatchers.IO) {
                             semaphore.withPermit {
@@ -419,13 +425,15 @@ object PlaybackController {
                                     val raw = DualEngineSynthesizer.executeSubTask(context, task, settings)
                                     val norm = if (raw.sampleRate == sr) raw.pcm16Le
                                     else PcmAudioUtils.resampleMono16Le(raw.pcm16Le, raw.sampleRate, sr)
-                                    val pad = PcmAudioUtils.silence16Le(pauseMs, sr)
+                                    val trimmed = PcmAudioUtils.trimOuterDeadSilence16Le(norm, sr)
+                                    val pcmWithBreath = if (trimmed.isEmpty()) ByteArray(0)
+                                    else trimmed + PcmAudioUtils.silence16Le(task.pauseAfterMs, sr)
                                     SynthesizedSlice(
                                         paragraphIndex = pIdx,
                                         paragraphText = paraText,
                                         isFirstInParagraph = isFirst,
                                         isLastInParagraph = isLast,
-                                        pcm16Le = norm + pad,
+                                        pcm16Le = pcmWithBreath,
                                         engineNote = DualEngineSynthesizer.lastEngineUsedNote
                                     )
                                 }
@@ -478,13 +486,15 @@ object PlaybackController {
                                 val raw = DualEngineSynthesizer.executeSubTask(context, task, settings)
                                 val norm = if (raw.sampleRate == sr) raw.pcm16Le
                                 else PcmAudioUtils.resampleMono16Le(raw.pcm16Le, raw.sampleRate, sr)
-                                val pad = PcmAudioUtils.silence16Le(task.pauseAfterMs, sr)
+                                val trimmed = PcmAudioUtils.trimOuterDeadSilence16Le(norm, sr)
+                                val pcmWithBreath = if (trimmed.isEmpty()) ByteArray(0)
+                                else trimmed + PcmAudioUtils.silence16Le(task.pauseAfterMs, sr)
                                 SynthesizedSlice(
                                     paragraphIndex = 0,
                                     paragraphText = previewText,
                                     isFirstInParagraph = isFirst,
                                     isLastInParagraph = isLast,
-                                    pcm16Le = norm + pad,
+                                    pcm16Le = pcmWithBreath,
                                     engineNote = DualEngineSynthesizer.lastEngineUsedNote
                                 )
                             }
@@ -521,9 +531,43 @@ object PlaybackController {
         ).coerceAtLeast(4096)
 
         var track: AudioTrack? = null
+        var cueWatcherJob: Job? = null
+        val pendingCues = java.util.concurrent.ConcurrentLinkedQueue<ParagraphCue>()
         var totalFramesWritten = 0L
-        var prevParagraphEndFrame = 0L
-        var displayedParagraphIndex = initialParagraphIndex
+        var lastQueuedParagraphIndex = initialParagraphIndex
+
+        fun drainTriggeredCues(activeT: AudioTrack) {
+            val head = try {
+                activeT.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            } catch (_: Exception) {
+                return
+            }
+            var fired: ParagraphCue? = null
+            while (true) {
+                val nextCue = pendingCues.peek() ?: break
+                if (head >= nextCue.startFrame) {
+                    fired = pendingCues.poll()
+                } else {
+                    break
+                }
+            }
+            if (fired != null) {
+                var updated = false
+                synchronized(lock) {
+                    if (isSessionCurrent(sid)) {
+                        _snapshot.value = _snapshot.value.copy(
+                            chunkIndex = fired.paragraphIndex,
+                            currentText = fired.paragraphText,
+                            synthesizing = false,
+                            engineNote = fired.engineNote,
+                            lastError = null
+                        )
+                        updated = true
+                    }
+                }
+                if (updated) emitState()
+            }
+        }
 
         try {
             for (deferred in readyChannel) {
@@ -554,40 +598,10 @@ object PlaybackController {
                     return false
                 }
 
-                // Frame-accurate WebView highlight & notification switch at paragraph boundary
-                if (slice.isFirstInParagraph && slice.paragraphIndex != displayedParagraphIndex) {
-                    val activeT = track
-                    if (activeT != null && prevParagraphEndFrame > 0L) {
-                        var guard = 0
-                        while (kotlin.coroutines.coroutineContext.isActive && isSessionCurrent(sid) && guard < 35) {
-                            val played = try {
-                                activeT.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                            } catch (_: Exception) {
-                                prevParagraphEndFrame
-                            }
-                            if (played >= prevParagraphEndFrame - 480L) break
-                            delay(20)
-                            guard++
-                        }
-                    }
-                    displayedParagraphIndex = slice.paragraphIndex
-                    synchronized(lock) {
-                        if (!isSessionCurrent(sid)) {
-                            producer.cancel()
-                            return false
-                        }
-                        _snapshot.value = _snapshot.value.copy(
-                            chunkIndex = slice.paragraphIndex,
-                            currentText = slice.paragraphText,
-                            synthesizing = false,
-                            engineNote = slice.engineNote,
-                            lastError = null
-                        )
-                    }
-                    emitState()
-                }
+                if (slice.pcm16Le.isEmpty()) continue
 
                 if (track == null) {
+                    lastQueuedParagraphIndex = slice.paragraphIndex
                     synchronized(lock) {
                         if (!isSessionCurrent(sid)) {
                             producer.cancel()
@@ -603,6 +617,8 @@ object PlaybackController {
                     }
                     emitState()
 
+                    // 1.0s (48 KB) hardware DMA ring buffer prevents any AudioFlinger underrun across paragraphs
+                    val trackBufBytes = maxOf(minBuf * 4, sr * 2)
                     val newTrack = AudioTrack.Builder()
                         .setAudioAttributes(
                             AudioAttributes.Builder()
@@ -617,7 +633,7 @@ object PlaybackController {
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                                 .build()
                         )
-                        .setBufferSizeInBytes(minBuf * 2)
+                        .setBufferSizeInBytes(trackBufBytes)
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build()
 
@@ -632,6 +648,25 @@ object PlaybackController {
                     }
                     newTrack.play()
                     track = newTrack
+
+                    // Asynchronous non-blocking playhead watcher: fires WebView highlight cues at the exact
+                    // hardware sample offset WITHOUT EVER stalling AudioTrack.write()!
+                    cueWatcherJob = scope.launch {
+                        while (isActive && isSessionCurrent(sid)) {
+                            drainTriggeredCues(newTrack)
+                            delay(25)
+                        }
+                    }
+                } else if (slice.isFirstInParagraph && slice.paragraphIndex != lastQueuedParagraphIndex) {
+                    lastQueuedParagraphIndex = slice.paragraphIndex
+                    pendingCues.add(
+                        ParagraphCue(
+                            startFrame = totalFramesWritten,
+                            paragraphIndex = slice.paragraphIndex,
+                            paragraphText = slice.paragraphText,
+                            engineNote = slice.engineNote
+                        )
+                    )
                 }
 
                 val data = slice.pcm16Le
@@ -646,16 +681,14 @@ object PlaybackController {
                     offset += written
                 }
                 totalFramesWritten += (data.size / 2).toLong()
-                if (slice.isLastInParagraph) {
-                    prevParagraphEndFrame = totalFramesWritten
-                }
             }
 
-            // Drain final hardware ring buffer at end of floor
+            // Drain final 1.0s hardware ring buffer at end of floor while firing any final paragraph cues
             val activeT = track
             if (activeT != null && totalFramesWritten > 0L) {
                 var guardLoops = 0
-                while (kotlin.coroutines.coroutineContext.isActive && isSessionCurrent(sid) && guardLoops < 45) {
+                while (kotlin.coroutines.coroutineContext.isActive && isSessionCurrent(sid) && guardLoops < 80) {
+                    drainTriggeredCues(activeT)
                     val played = try {
                         activeT.playbackHeadPosition.toLong() and 0xFFFFFFFFL
                     } catch (_: Exception) {
@@ -668,6 +701,7 @@ object PlaybackController {
             }
             return true
         } finally {
+            cueWatcherJob?.cancel()
             producer.cancel()
             val t = track
             if (t != null) {
