@@ -117,4 +117,15 @@ class EngineUnitTest {
             org.tauritavern.taverntts.engine.VoiceCatalog.sanitizeEdgeVoice("zh-CN-XiaomengNeural", "zh-CN-XiaoyiNeural")
         )
     }
+
+    @Test
+    fun bridgeUtf8BodyReaderPreservesChineseAlongsideAsciiTokens() {
+        val sample = "{\"chunks\":[\"正在镜前整理耳坠的刘涛，看着1080P和4K屏幕。“<<诸铭扬>>你好！”\"]}"
+        val rawBytes = sample.toByteArray(Charsets.UTF_8)
+        val decoded = org.tauritavern.taverntts.service.TavernBridgeServer.readExactUtf8(
+            java.io.ByteArrayInputStream(rawBytes),
+            rawBytes.size
+        )
+        assertEquals(sample, decoded)
+    }
 }

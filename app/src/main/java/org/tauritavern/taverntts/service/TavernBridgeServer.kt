@@ -34,6 +34,25 @@ class TavernBridgeServer(
 
     companion object {
         private const val TAG = "TavernBridgeServer"
+
+        /**
+         * Reads exact [byteCount] raw bytes from [ins] and decodes explicitly as UTF-8,
+         * bypassing NanoHTTPD 2.3.1's `ContentType.getEncoding()` fallback to `US-ASCII`
+         * (which otherwise corrupts every non-ASCII Chinese byte into `\uFFFD` when a client
+         * sends `Content-Type: application/json` without `; charset=UTF-8`).
+         */
+        internal fun readExactUtf8(ins: java.io.InputStream, byteCount: Int): String {
+            if (byteCount <= 0) return ""
+            val capped = byteCount.coerceAtMost(8 * 1024 * 1024)
+            val buf = ByteArray(capped)
+            var offset = 0
+            while (offset < capped) {
+                val n = ins.read(buf, offset, capped - offset)
+                if (n <= 0) break
+                offset += n
+            }
+            return String(buf, 0, offset, Charsets.UTF_8)
+        }
     }
 
     private val wsClients = Collections.synchronizedSet(HashSet<BridgeSocket>())
@@ -256,6 +275,13 @@ class TavernBridgeServer(
     }
 
     private fun readJsonBody(session: IHTTPSession): JSONObject {
+        val lenHeader = session.headers["content-length"] ?: session.headers["Content-Length"]
+        val contentLen = lenHeader?.trim()?.toIntOrNull()
+        if (contentLen != null) {
+            if (contentLen <= 0) return JSONObject()
+            val raw = readExactUtf8(session.inputStream, contentLen)
+            return if (raw.isBlank()) JSONObject() else JSONObject(raw)
+        }
         val files = HashMap<String, String>()
         session.parseBody(files)
         val raw = files["postData"].orEmpty()
