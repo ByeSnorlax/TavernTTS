@@ -7,7 +7,6 @@ import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
-import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 
@@ -39,13 +38,18 @@ object CustomVitsLocalEngine {
     private var cachedLexKey: String = ""
     private var singleCharMeloMap: Map<String, Pair<List<String>, List<String>>> = emptyMap()
 
+    private val NAME_JSON_REGEX = Regex(""""name"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"""")
+
     fun readVoiceDisplayName(dir: File): String {
         val metaFile = File(dir, "voice_meta.json")
         if (metaFile.isFile) {
             try {
-                val obj = JSONObject(metaFile.readText(Charsets.UTF_8))
-                val n = obj.optString("name", "").trim()
-                if (n.isNotEmpty()) return n
+                val raw = metaFile.readText(Charsets.UTF_8)
+                val m = NAME_JSON_REGEX.find(raw)
+                if (m != null) {
+                    val n = m.groupValues[1].replace("\\\"", "\"").trim()
+                    if (n.isNotEmpty()) return n
+                }
             } catch (_: Throwable) {
             }
         }
