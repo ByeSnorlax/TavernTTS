@@ -200,4 +200,90 @@ object PcmAudioUtils {
         }.array()
         return header + pcm16Le
     }
+
+    /**
+     * Parses a RIFF WAVE byte array (such as produced by Android `TextToSpeech.synthesizeToFile`
+     * from MultiTTS offline Xiaoxiao) into a mono 16-bit LE [PcmChunk] with its true sample rate.
+     */
+    fun parseWavToPcm16Le(wavBytes: ByteArray): PcmChunk {
+        if (wavBytes.size < 44) {
+            throw IllegalArgumentException("WAV 数据过短 (${wavBytes.size} bytes)")
+        }
+        val bb = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val riff = String(wavBytes, 0, 4, Charsets.US_ASCII)
+        val wave = String(wavBytes, 8, 4, Charsets.US_ASCII)
+        if (riff != "RIFF" || wave != "WAVE") {
+            throw IllegalArgumentException("无效的 RIFF WAVE 音频头")
+        }
+
+        var audioFormat = 1
+        var channels = 1
+        var sampleRate = TARGET_SAMPLE_RATE
+        var bitsPerSample = 16
+        var dataOffset = -1
+        var dataSize = 0
+
+        var cursor = 12
+        while (cursor + 8 <= wavBytes.size) {
+            val chunkId = String(wavBytes, cursor, 4, Charsets.US_ASCII)
+            val chunkSize = bb.getInt(cursor + 4)
+            val payloadStart = cursor + 8
+            if (chunkId == "fmt " && chunkSize >= 16 && payloadStart + 16 <= wavBytes.size) {
+                audioFormat = bb.getShort(payloadStart).toInt() and 0xFFFF
+                channels = (bb.getShort(payloadStart + 2).toInt() and 0xFFFF).coerceAtLeast(1)
+                sampleRate = bb.getInt(payloadStart + 4).takeIf { it in 4000..192000 } ?: TARGET_SAMPLE_RATE
+                bitsPerSample = (bb.getShort(payloadStart + 14).toInt() and 0xFFFF).takeIf { it > 0 } ?: 16
+            } else if (chunkId == "data") {
+                dataOffset = payloadStart
+                val maxAvail = wavBytes.size - payloadStart
+                dataSize = if (chunkSize <= 0 || chunkSize > maxAvail) maxAvail else chunkSize
+                break
+            }
+            if (chunkSize < 0) break
+            val padded = chunkSize + (chunkSize and 1)
+            val next = payloadStart + padded
+            if (next <= cursor) break
+            cursor = next
+        }
+
+        if (dataOffset < 0 || dataSize <= 0) {
+            throw IllegalArgumentException("WAV 文件中未包含有效音频数据块")
+        }
+
+        var pcm16: ByteArray = when {
+            audioFormat == 3 && bitsPerSample == 32 -> {
+                val floatCount = dataSize / 4
+                val floats = FloatArray(floatCount) { i -> bb.getFloat(dataOffset + i * 4) }
+                floatToPcm16Le(floats, 1.0f)
+            }
+            audioFormat == 1 && bitsPerSample == 8 -> {
+                val out = ByteArray(dataSize * 2)
+                val outBb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+                for (i in 0 until dataSize) {
+                    val u8 = wavBytes[dataOffset + i].toInt() and 0xFF
+                    outBb.putShort(((u8 - 128) shl 8).toShort())
+                }
+                out
+            }
+            else -> {
+                val evenLen = (dataSize / 2) * 2
+                wavBytes.copyOfRange(dataOffset, dataOffset + evenLen)
+            }
+        }
+
+        if (channels == 2) {
+            pcm16 = downmixStereoToMono16Le(pcm16)
+        } else if (channels > 2) {
+            val frameBytes = channels * 2
+            val frames = pcm16.size / frameBytes
+            val mono = ByteArray(frames * 2)
+            for (f in 0 until frames) {
+                mono[f * 2] = pcm16[f * frameBytes]
+                mono[f * 2 + 1] = pcm16[f * frameBytes + 1]
+            }
+            pcm16 = mono
+        }
+
+        return PcmChunk(pcm16, sampleRate)
+    }
 }

@@ -171,4 +171,37 @@ class EngineUnitTest {
         // Expected: 10ms lead (240) + 50ms active1 (1200) + 30ms interiorValley (720) + 50ms active2 (1200) + 18ms tail (432) = 3792 samples
         assertEquals(3792, trimmedSamples)
     }
+
+    @Test
+    fun localMultiTtsRoleFormatterAndWavParserRoundTrip() {
+        assertEquals(
+            "哑光房门在身后合拢。",
+            org.tauritavern.taverntts.engine.LocalMultiTtsEngine.formatTextForMultiTtsRole(
+                "哑光房门在身后合拢。",
+                SegmentRole.NARRATOR
+            )
+        )
+        assertEquals(
+            "“现在断网自动切回原本的本地晓晓了。”",
+            org.tauritavern.taverntts.engine.LocalMultiTtsEngine.formatTextForMultiTtsRole(
+                "现在断网自动切回原本的本地晓晓了。",
+                SegmentRole.DIALOGUE
+            )
+        )
+
+        // Default offline fallback is MULTITTS_XIAOXIAO (instead of Kokoro)
+        val defaultSettings = org.tauritavern.taverntts.engine.TtsSettings()
+        assertEquals(
+            org.tauritavern.taverntts.engine.OfflineFallbackKind.MULTITTS_XIAOXIAO,
+            defaultSettings.offlineFallbackKind
+        )
+
+        // Verify 16kHz 16-bit WAV round-trip (MultiTTS Narrator Xiaoxiao native sample rate)
+        val samplePcm = ByteArray(3200) { idx -> (idx % 97).toByte() }
+        val wav16k = org.tauritavern.taverntts.engine.PcmAudioUtils.wrapAsWav(samplePcm, sampleRate = 16000)
+        val parsed = org.tauritavern.taverntts.engine.PcmAudioUtils.parseWavToPcm16Le(wav16k)
+        assertEquals(16000, parsed.sampleRate)
+        assertEquals(samplePcm.size, parsed.pcm16Le.size)
+        assertTrue(samplePcm.contentEquals(parsed.pcm16Le))
+    }
 }

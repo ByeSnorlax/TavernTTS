@@ -5,6 +5,7 @@ import android.util.Log
 
 data class SynthesisSubTask(
     val text: String,
+    val role: SegmentRole,
     val roleConfig: RoleVoiceConfig,
     val finalSpeed: Float,
     val finalVol: Float,
@@ -14,11 +15,10 @@ data class SynthesisSubTask(
 
 /**
  * Unified paragraph synthesizer supporting:
- * - Fast lead-in + multi-sentence streaming ([buildSubTasks] with `isLeadParagraph`) for both
- *   Kokoro Local and Edge Cloud;
- * - Speculative first-clause pre-warming ([prewarmLeadTextAsync]) when the user taps a sentence;
- * - Direct single-role voice preview ([buildRolePreviewSubTasks]) with zero silent fallback;
- * - Whole-paragraph synthesis ([synthesizeParagraph]) for Android System `TextToSpeechService` & `/forward`.
+ * - **Edge Cloud Full Xiaoxiao** (`EDGE_CLOUD`) with automatic 0ms offline failover to the user's
+ *   **Original Local Offline Xiaoxiao in MultiTTS** (`MULTITTS_XIAOXIAO`, default) or `KOKORO_LOCAL`;
+ * - **Direct Local Offline Xiaoxiao (`MULTITTS_LOCAL`)** via Android IBinder `synthesizeToFile`;
+ * - **Local Kokoro v1.1-zh (`KOKORO_LOCAL`)** via `sherpa-onnx`.
  */
 object DualEngineSynthesizer {
     private const val TAG = "DualEngineSynthesizer"
@@ -56,6 +56,7 @@ object DualEngineSynthesizer {
             appendRoleTasks(
                 tasks = tasks,
                 rawText = seg.text,
+                role = seg.role,
                 roleCfg = roleCfg,
                 globalSpeed = globalSpeed,
                 settings = settings,
@@ -66,43 +67,56 @@ object DualEngineSynthesizer {
         return tasks
     }
 
-    /**
-     * Speculatively pre-warms connection pool (and first lead-in clause MP3 in Edge mode, or ONNX
-     * runtime in Kokoro mode) right when the user single-taps a sentence in TT Tavern.
-     */
     fun prewarmLeadTextAsync(
         context: Context,
         leadParagraph: String,
         settings: TtsSettings = AppPrefs.current
     ) {
-        if (settings.engineKind == EngineKind.KOKORO_LOCAL) {
-            KokoroLocalEngine.prewarmAsync(context)
-            return
+        when (settings.engineKind) {
+            EngineKind.KOKORO_LOCAL -> {
+                KokoroLocalEngine.prewarmAsync(context)
+                return
+            }
+            EngineKind.MULTITTS_LOCAL -> {
+                LocalMultiTtsEngine.prewarmAsync(context, settings)
+                return
+            }
+            EngineKind.EDGE_CLOUD -> {
+                if (settings.cloudAutoFallbackLocal &&
+                    settings.offlineFallbackKind == OfflineFallbackKind.MULTITTS_XIAOXIAO
+                ) {
+                    LocalMultiTtsEngine.prewarmAsync(context, settings)
+                }
+                if (!EdgeCloudEngine.isNetworkLikelyAvailable(context)) {
+                    return
+                }
+                EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
+                if (leadParagraph.isBlank()) return
+                val firstTask = buildSubTasks(
+                    context = context,
+                    paragraph = leadParagraph,
+                    speedOverride = null,
+                    settings = settings,
+                    allowFallback = false,
+                    isLeadParagraph = true
+                ).firstOrNull() ?: return
+                val cloudText = DynamicLexiconManager.applyCloudTextPronunciations(firstTask.text, settings)
+                EdgeCloudEngine.prewarmMp3ClauseAsync(
+                    text = cloudText,
+                    voiceName = firstTask.roleConfig.edgeVoice,
+                    speedMultiplier = firstTask.finalSpeed,
+                    pitchHz = firstTask.roleConfig.edgePitchHz,
+                    chromiumVersion = settings.edgeChromiumVersion
+                )
+            }
         }
-        EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
-        if (leadParagraph.isBlank()) return
-        val firstTask = buildSubTasks(
-            context = context,
-            paragraph = leadParagraph,
-            speedOverride = null,
-            settings = settings,
-            allowFallback = false,
-            isLeadParagraph = true
-        ).firstOrNull() ?: return
-        val cloudText = DynamicLexiconManager.applyCloudTextPronunciations(firstTask.text, settings)
-        EdgeCloudEngine.prewarmMp3ClauseAsync(
-            text = cloudText,
-            voiceName = firstTask.roleConfig.edgeVoice,
-            speedMultiplier = firstTask.finalSpeed,
-            pitchHz = firstTask.roleConfig.edgePitchHz,
-            chromiumVersion = settings.edgeChromiumVersion
-        )
     }
 
     fun buildRolePreviewSubTasks(
         context: Context,
         sampleText: String,
         roleConfig: RoleVoiceConfig,
+        role: SegmentRole = SegmentRole.NARRATOR,
         settings: TtsSettings = AppPrefs.current
     ): List<SynthesisSubTask> {
         val clean = sampleText.trim().trim('“', '”', '"', '「', '」')
@@ -119,6 +133,7 @@ object DualEngineSynthesizer {
         appendRoleTasks(
             tasks = tasks,
             rawText = clean,
+            role = role,
             roleCfg = roleConfig,
             globalSpeed = globalSpeed,
             settings = settings,
@@ -131,6 +146,7 @@ object DualEngineSynthesizer {
     private fun appendRoleTasks(
         tasks: MutableList<SynthesisSubTask>,
         rawText: String,
+        role: SegmentRole,
         roleCfg: RoleVoiceConfig,
         globalSpeed: Float,
         settings: TtsSettings,
@@ -151,20 +167,17 @@ object DualEngineSynthesizer {
                     else -> 145f
                 }
                 val endPause = (baseMs / speedScale).toInt().coerceIn(30, 190)
-                tasks.add(SynthesisSubTask(clause, roleCfg, finalSpeed, finalVol, endPause, allowFallback))
+                tasks.add(SynthesisSubTask(clause, role, roleCfg, finalSpeed, finalVol, endPause, allowFallback))
             }
         } else {
             val clauses = DynamicLexiconManager.splitForEdgeStreaming(rawText, isLeadSegment)
             clauses.forEach { clause ->
-                // After trimming outer dead MP3 zero-padding (keeping 10ms head + 18ms tail = 28ms),
-                // use the exact same tight speed-scaled breath (~145ms / speed) for both intra-paragraph
-                // sentence breaks AND inter-paragraph breaks so transitions are completely imperceptible!
                 val baseMs = if (
                     clause.endsWith("，") || clause.endsWith(",") || clause.endsWith("、") ||
                     clause.endsWith("：") || clause.endsWith(":")
                 ) 75f else 145f
                 val endPause = (baseMs / speedScale).toInt().coerceIn(25, 185)
-                tasks.add(SynthesisSubTask(clause, roleCfg, finalSpeed, finalVol, endPause, allowFallback))
+                tasks.add(SynthesisSubTask(clause, role, roleCfg, finalSpeed, finalVol, endPause, allowFallback))
             }
         }
     }
@@ -182,6 +195,18 @@ object DualEngineSynthesizer {
                     text = task.text,
                     sid = task.roleConfig.kokoroSid,
                     speed = task.finalSpeed,
+                    volumeGain = task.finalVol,
+                    settings = settings
+                )
+            }
+            EngineKind.MULTITTS_LOCAL -> {
+                val fixedText = DynamicLexiconManager.applyCloudTextPronunciations(task.text, settings)
+                lastEngineUsedNote = "本地离线晓晓 (MultiTTS)"
+                LocalMultiTtsEngine.synthesize(
+                    context = context,
+                    text = fixedText,
+                    role = task.role,
+                    speedMultiplier = task.finalSpeed,
                     volumeGain = task.finalVol,
                     settings = settings
                 )
@@ -212,13 +237,44 @@ object DualEngineSynthesizer {
                 } catch (unsupportedErr: EdgeCloudEngine.EdgeVoiceUnsupportedException) {
                     throw unsupportedErr
                 } catch (cloudErr: Throwable) {
-                    Log.w(TAG, "Edge cloud synthesis failed: ${cloudErr.message}")
-                    if (
-                        task.allowFallback &&
-                        settings.cloudAutoFallbackLocal &&
-                        KokoroLocalEngine.isModelInstalled(context, settings.activeModelFolder)
-                    ) {
-                        lastEngineUsedNote = "⚠️ 云端断网 -> 已降级本地 Kokoro"
+                    Log.w(TAG, "Edge cloud unavailable (${cloudErr.message}), checking offline fallback...")
+                    if (task.allowFallback && settings.cloudAutoFallbackLocal) {
+                        executeOfflineFallback(context, task, cloudText, settings, cloudErr)
+                    } else {
+                        throw cloudErr
+                    }
+                }
+            }
+        }
+    }
+
+    private fun executeOfflineFallback(
+        context: Context,
+        task: SynthesisSubTask,
+        correctedText: String,
+        settings: TtsSettings,
+        originalErr: Throwable
+    ): PcmChunk {
+        val hasMultiTts = LocalMultiTtsEngine.isAnyExternalEngineAvailable(context, settings.externalTtsPackage)
+        val hasKokoro = KokoroLocalEngine.isModelInstalled(context, settings.activeModelFolder)
+
+        if (settings.offlineFallbackKind == OfflineFallbackKind.MULTITTS_XIAOXIAO) {
+            if (hasMultiTts) {
+                return try {
+                    val c = LocalMultiTtsEngine.synthesize(
+                        context = context,
+                        text = correctedText,
+                        role = task.role,
+                        speedMultiplier = task.finalSpeed,
+                        volumeGain = task.finalVol,
+                        settings = settings
+                    )
+                    lastEngineUsedNote = "📴 断网降级 -> 本地离线晓晓"
+                    c
+                } catch (mttsErr: Throwable) {
+                    Log.w(TAG, "MultiTTS fallback failed (${mttsErr.message})")
+                    if (hasKokoro) {
+                        lastEngineUsedNote = "📴 断网降级 -> 本地 Kokoro"
                         KokoroLocalEngine.synthesize(
                             context = context,
                             text = task.text,
@@ -228,10 +284,45 @@ object DualEngineSynthesizer {
                             settings = settings
                         )
                     } else {
-                        throw cloudErr
+                        throw mttsErr
                     }
                 }
+            } else if (hasKokoro) {
+                lastEngineUsedNote = "📴 断网降级 -> 本地 Kokoro (未装MultiTTS)"
+                return KokoroLocalEngine.synthesize(
+                    context = context,
+                    text = task.text,
+                    sid = task.roleConfig.kokoroSid,
+                    speed = task.finalSpeed,
+                    volumeGain = task.finalVol,
+                    settings = settings
+                )
             }
+            throw originalErr
+        } else {
+            if (hasKokoro) {
+                lastEngineUsedNote = "📴 断网降级 -> 本地 Kokoro"
+                return KokoroLocalEngine.synthesize(
+                    context = context,
+                    text = task.text,
+                    sid = task.roleConfig.kokoroSid,
+                    speed = task.finalSpeed,
+                    volumeGain = task.finalVol,
+                    settings = settings
+                )
+            } else if (hasMultiTts) {
+                val c = LocalMultiTtsEngine.synthesize(
+                    context = context,
+                    text = correctedText,
+                    role = task.role,
+                    speedMultiplier = task.finalSpeed,
+                    volumeGain = task.finalVol,
+                    settings = settings
+                )
+                lastEngineUsedNote = "📴 断网降级 -> 本地离线晓晓"
+                return c
+            }
+            throw originalErr
         }
     }
 

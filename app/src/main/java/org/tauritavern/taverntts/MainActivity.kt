@@ -53,8 +53,14 @@ class MainActivity : ComponentActivity() {
         PlaybackController.init(this)
         requestNotifPermissionIfNeeded()
         TavernPlaybackService.ensureRunning(this)
-        if (AppPrefs.current.engineKind == EngineKind.EDGE_CLOUD) {
-            EdgeCloudEngine.prewarmConnectionsAsync(2, AppPrefs.current.edgeChromiumVersion)
+        val bootSettings = AppPrefs.current
+        if (bootSettings.engineKind == EngineKind.EDGE_CLOUD) {
+            EdgeCloudEngine.prewarmConnectionsAsync(2, bootSettings.edgeChromiumVersion)
+        }
+        if (bootSettings.engineKind == EngineKind.MULTITTS_LOCAL ||
+            (bootSettings.cloudAutoFallbackLocal && bootSettings.offlineFallbackKind == OfflineFallbackKind.MULTITTS_XIAOXIAO)
+        ) {
+            LocalMultiTtsEngine.prewarmAsync(this, bootSettings)
         }
         AppSelfUpdater.checkUpdate(silent = true)
 
@@ -316,33 +322,44 @@ private fun DashboardTab(
     onGoModelTab: () -> Unit
 ) {
     val localReady = installedModels.isNotEmpty()
+    val detectedMultiTts = remember(settings.externalTtsPackage, settings.engineKind, settings.offlineFallbackKind) {
+        LocalMultiTtsEngine.resolveTargetEngine(context, settings.externalTtsPackage)
+    }
 
     if (settings.engineKind == EngineKind.KOKORO_LOCAL && !localReady) {
-        SectionCard(title = "⚠️ 首次使用：请先安装本地离线模型", highlightColor = Color(0xFFF59E0B)) {
+        SectionCard(title = "⚠️ 尚未下载 Kokoro 模型包", highlightColor = Color(0xFFF59E0B)) {
             Text(
-                "当前默认使用纯本地离线 Kokoro v1.1-zh 引擎，尚未检测到模型文件。点击下方按钮一键下载（或临时切换为免费云端满血晓晓免下载直接听）。",
+                "你选择了 Kokoro 离线引擎但尚未下载其模型包。若手机已装有原本的 MultiTTS 离线晓晓，可直接切到「本地离线晓晓 (MultiTTS)」或「免费云端满血晓晓」免下载直接使用！",
                 fontSize = 13.sp,
                 color = Color(0xFFFDE68A)
             )
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onGoModelTab, modifier = Modifier.weight(1f)) {
-                    Text("前往下载离线模型")
-                }
-                OutlinedButton(
-                    onClick = { AppPrefs.update { it.copy(engineKind = EngineKind.EDGE_CLOUD) } },
+                Button(
+                    onClick = { AppPrefs.update { it.copy(engineKind = EngineKind.MULTITTS_LOCAL) } },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("先用云端满血晓晓")
+                    Text("用原本的本地晓晓")
+                }
+                OutlinedButton(onClick = onGoModelTab, modifier = Modifier.weight(1f)) {
+                    Text("去下载 Kokoro")
                 }
             }
         }
     }
 
-    // Core Dual-Engine Switcher
-    SectionCard(title = "🚀 发声引擎双核切换") {
+    // Core Multi-Engine Switcher
+    SectionCard(title = "🚀 发声引擎切换（云端满血 + 断网秒切本地晓晓）") {
         EngineKind.entries.forEach { kind ->
             val selected = settings.engineKind == kind
+            val selectEngine = {
+                AppPrefs.update { it.copy(engineKind = kind) }
+                when (kind) {
+                    EngineKind.EDGE_CLOUD -> EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
+                    EngineKind.MULTITTS_LOCAL -> LocalMultiTtsEngine.prewarmAsync(context, settings)
+                    EngineKind.KOKORO_LOCAL -> KokoroLocalEngine.prewarmAsync(context)
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -353,32 +370,31 @@ private fun DashboardTab(
                         color = if (selected) Color(0xFF38BDF8) else Color(0xFF334155),
                         shape = RoundedCornerShape(10.dp)
                     )
-                    .clickable {
-                        AppPrefs.update { it.copy(engineKind = kind) }
-                        if (kind == EngineKind.EDGE_CLOUD) {
-                            EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
-                        }
-                    }
+                    .clickable { selectEngine() }
                     .padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 RadioButton(
                     selected = selected,
-                    onClick = {
-                        AppPrefs.update { it.copy(engineKind = kind) }
-                        if (kind == EngineKind.EDGE_CLOUD) {
-                            EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
-                        }
-                    }
+                    onClick = { selectEngine() }
                 )
                 Spacer(Modifier.width(6.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(kind.label, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    val desc = if (kind == EngineKind.KOKORO_LOCAL) {
-                        if (localReady) "✅ 已装模型：${settings.activeModelFolder}（零流量 · 103音色 · 动态角色词典防断词）"
-                        else "纯离线零流量，需先在「模型库」下载约 140MB / 348MB 模型包"
-                    } else {
-                        "0 元免 Key 微软 Edge 云端母版（晓晓/晓伊/晓臻/云希等 + 支持双满血晓晓调音），自带上下文语义理解"
+                    val desc = when (kind) {
+                        EngineKind.EDGE_CLOUD ->
+                            "0 元免 Key 微软 Edge 云端母版（支持双满血晓晓调音），断网 0ms 自动切回本地晓晓"
+                        EngineKind.MULTITTS_LOCAL -> {
+                            if (detectedMultiTts != null) {
+                                "✅ 已连通本机 ${detectedMultiTts.label} (${detectedMultiTts.packageName}) · 纯离线复用你原本的双晓晓 + 段间无缝续播"
+                            } else {
+                                "⚠️ 未检测到本机 MultiTTS 应用，请确认已安装 MultiTTS 并配好离线晓晓"
+                            }
+                        }
+                        EngineKind.KOKORO_LOCAL -> {
+                            if (localReady) "✅ 已装模型：${settings.activeModelFolder}（备用纯离线 103 音色）"
+                            else "备用纯离线模型（用原本的本地晓晓则无需下载此项）"
+                        }
                     }
                     Text(desc, fontSize = 12.sp, color = Color(0xFF94A3B8))
                 }
@@ -392,11 +408,103 @@ private fun DashboardTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("断网时自动无缝降级到本地 Kokoro 引擎", fontSize = 13.sp)
+                Text("断网时自动无缝降级到离线语音", fontSize = 13.5.sp)
                 Switch(
                     checked = settings.cloudAutoFallbackLocal,
                     onCheckedChange = { v -> AppPrefs.update { it.copy(cloudAutoFallbackLocal = v) } }
                 )
+            }
+            if (settings.cloudAutoFallbackLocal) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("断网降级目标：", fontSize = 12.5.sp, color = Color(0xFF94A3B8))
+                    OfflineFallbackKind.entries.forEach { fb ->
+                        FilterChip(
+                            selected = settings.offlineFallbackKind == fb,
+                            onClick = {
+                                AppPrefs.update { it.copy(offlineFallbackKind = fb) }
+                                if (fb == OfflineFallbackKind.MULTITTS_XIAOXIAO) {
+                                    LocalMultiTtsEngine.prewarmAsync(context, settings)
+                                }
+                            },
+                            label = { Text(fb.label, fontSize = 11.5.sp) }
+                        )
+                    }
+                }
+            }
+        }
+
+        val showMultiTtsCalib = settings.engineKind == EngineKind.MULTITTS_LOCAL ||
+            (settings.engineKind == EngineKind.EDGE_CLOUD &&
+                settings.cloudAutoFallbackLocal &&
+                settings.offlineFallbackKind == OfflineFallbackKind.MULTITTS_XIAOXIAO)
+
+        if (showMultiTtsCalib) {
+            Spacer(Modifier.height(6.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF0F172A))
+                    .border(1.dp, Color(0xFF1E3A5F), RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    if (detectedMultiTts != null)
+                        "🟢 本地晓晓就绪：已绑定 ${detectedMultiTts.label}（免开 8774 转发，自动区分旁白与“对话”双晓晓）"
+                    else
+                        "🟠 未检出 MultiTTS：请确认手机已安装 MultiTTS 并在系统设置允许其关联启动",
+                    fontSize = 12.sp,
+                    color = if (detectedMultiTts != null) Color(0xFF34D399) else Color(0xFFFBBF24)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "本地晓晓语速对齐：${String.format(Locale.US, "%.2f", settings.multiTtsSpeedFactor)}x",
+                        fontSize = 12.5.sp,
+                        color = Color(0xFFE2E8F0)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        FilledTonalButton(
+                            onClick = {
+                                AppPrefs.update {
+                                    it.copy(multiTtsSpeedFactor = (it.multiTtsSpeedFactor - 0.15f).coerceIn(0.4f, 4.0f))
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp)
+                        ) { Text("-0.15", fontSize = 11.5.sp) }
+                        FilledTonalButton(
+                            onClick = { AppPrefs.update { it.copy(multiTtsSpeedFactor = 1.0f) } },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp)
+                        ) { Text("1.0", fontSize = 11.5.sp) }
+                        FilledTonalButton(
+                            onClick = {
+                                AppPrefs.update {
+                                    it.copy(multiTtsSpeedFactor = (it.multiTtsSpeedFactor + 0.15f).coerceIn(0.4f, 4.0f))
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp)
+                        ) { Text("+0.15", fontSize = 11.5.sp) }
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        PlaybackController.previewLocalMultiTtsOfflineXiaoxiao(context) { err ->
+                            Toast.makeText(context, "本地晓晓试听失败：$err", Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(vertical = 4.dp)
+                ) {
+                    Text("🔔 免断网一键试听「原本的本地离线晓晓」", fontSize = 12.sp)
+                }
             }
         }
     }
@@ -742,8 +850,8 @@ private fun VoiceAndSpeedTab(
             } else {
                 TextButton(
                     onClick = {
-                        val nextKind = if (settings.engineKind == EngineKind.EDGE_CLOUD)
-                            EngineKind.KOKORO_LOCAL else EngineKind.EDGE_CLOUD
+                        val all = EngineKind.entries
+                        val nextKind = all[(all.indexOf(settings.engineKind) + 1) % all.size]
                         AppPrefs.update { it.copy(engineKind = nextKind) }
                     }
                 ) {
@@ -887,6 +995,7 @@ private fun VoiceAndSpeedTab(
                 roleConfig = settings.narrator,
                 sampleText = "哑光黑胡桃木房门在身后沉稳合拢，指腹在冰凉的钛金属边框上轻轻摩挲了一下。",
                 roleTitle = "旁白音色试听",
+                role = SegmentRole.NARRATOR,
                 onErrorMain = { msg ->
                     Toast.makeText(context, "旁白试听失败：$msg", Toast.LENGTH_LONG).show()
                 }
@@ -905,8 +1014,9 @@ private fun VoiceAndSpeedTab(
             PlaybackController.previewRoleVoice(
                 context = context,
                 roleConfig = settings.dialogue,
-                sampleText = "你好呀，现在每个云端音色都是微软官方真实声线，再也不会静默跳回同一个声音了。",
+                sampleText = "你好呀，现在有网用满血晓晓，断网自动切回原本的本地双晓晓了。",
                 roleTitle = "对话音色试听",
+                role = SegmentRole.DIALOGUE,
                 onErrorMain = { msg ->
                     Toast.makeText(context, "对话试听失败：$msg", Toast.LENGTH_LONG).show()
                 }
@@ -928,45 +1038,53 @@ private fun RoleVoiceEditorCard(
     var expanded by remember { mutableStateOf(false) }
 
     SectionCard(title = title) {
-        val currentLabel = if (engineKind == EngineKind.KOKORO_LOCAL) {
-            kokoroVoices.find { it.sid == roleConfig.kokoroSid }?.displayName
-                ?: "Kokoro 音色 #${roleConfig.kokoroSid}"
+        if (engineKind == EngineKind.MULTITTS_LOCAL) {
+            Text(
+                "当前音色：自动使用你 MultiTTS 内设好的旁白 / 对话离线晓晓",
+                fontSize = 13.sp,
+                color = Color(0xFF34D399)
+            )
         } else {
-            val safeId = VoiceCatalog.sanitizeEdgeVoice(roleConfig.edgeVoice, "zh-CN-XiaoxiaoNeural")
-            edgeVoices.find { it.shortName == safeId }?.displayName ?: safeId
-        }
-
-        Box(modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
-                onClick = { expanded = true },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("当前音色：$currentLabel ▼", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val currentLabel = if (engineKind == EngineKind.KOKORO_LOCAL) {
+                kokoroVoices.find { it.sid == roleConfig.kokoroSid }?.displayName
+                    ?: "Kokoro 音色 #${roleConfig.kokoroSid}"
+            } else {
+                val safeId = VoiceCatalog.sanitizeEdgeVoice(roleConfig.edgeVoice, "zh-CN-XiaoxiaoNeural")
+                edgeVoices.find { it.shortName == safeId }?.displayName ?: safeId
             }
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false },
-                modifier = Modifier.heightIn(max = 360.dp)
-            ) {
-                if (engineKind == EngineKind.KOKORO_LOCAL) {
-                    kokoroVoices.forEach { item ->
-                        DropdownMenuItem(
-                            text = { Text(item.displayName, fontSize = 13.sp) },
-                            onClick = {
-                                expanded = false
-                                onUpdate(roleConfig.copy(kokoroSid = item.sid))
-                            }
-                        )
-                    }
-                } else {
-                    edgeVoices.forEach { item ->
-                        DropdownMenuItem(
-                            text = { Text("[${item.gender}] ${item.displayName}", fontSize = 13.sp) },
-                            onClick = {
-                                expanded = false
-                                onUpdate(roleConfig.copy(edgeVoice = item.shortName))
-                            }
-                        )
+
+            Box(modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { expanded = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("当前音色：$currentLabel ▼", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false },
+                    modifier = Modifier.heightIn(max = 360.dp)
+                ) {
+                    if (engineKind == EngineKind.KOKORO_LOCAL) {
+                        kokoroVoices.forEach { item ->
+                            DropdownMenuItem(
+                                text = { Text(item.displayName, fontSize = 13.sp) },
+                                onClick = {
+                                    expanded = false
+                                    onUpdate(roleConfig.copy(kokoroSid = item.sid))
+                                }
+                            )
+                        }
+                    } else {
+                        edgeVoices.forEach { item ->
+                            DropdownMenuItem(
+                                text = { Text("[${item.gender}] ${item.displayName}", fontSize = 13.sp) },
+                                onClick = {
+                                    expanded = false
+                                    onUpdate(roleConfig.copy(edgeVoice = item.shortName))
+                                }
+                            )
+                        }
                     }
                 }
             }

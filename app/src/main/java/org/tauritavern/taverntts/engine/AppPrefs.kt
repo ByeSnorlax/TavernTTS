@@ -9,12 +9,23 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class EngineKind(val id: String, val label: String) {
-    KOKORO_LOCAL("kokoro", "本地离线 Kokoro v1.1-zh"),
-    EDGE_CLOUD("edge", "免费云端满血晓晓 (Edge)");
+    EDGE_CLOUD("edge", "免费云端满血晓晓 (Edge)"),
+    MULTITTS_LOCAL("multitts", "本地离线晓晓 (直连手机 MultiTTS)"),
+    KOKORO_LOCAL("kokoro", "本地离线 Kokoro v1.1-zh");
 
     companion object {
         fun fromId(id: String?): EngineKind =
-            entries.find { it.id == id } ?: KOKORO_LOCAL
+            entries.find { it.id == id } ?: EDGE_CLOUD
+    }
+}
+
+enum class OfflineFallbackKind(val id: String, val label: String) {
+    MULTITTS_XIAOXIAO("multitts", "原本的本地晓晓 (MultiTTS)"),
+    KOKORO_LOCAL("kokoro", "本地 Kokoro v1.1");
+
+    companion object {
+        fun fromId(id: String?): OfflineFallbackKind =
+            entries.find { it.id == id } ?: MULTITTS_XIAOXIAO
     }
 }
 
@@ -27,8 +38,11 @@ data class RoleVoiceConfig(
 )
 
 data class TtsSettings(
-    val engineKind: EngineKind = EngineKind.KOKORO_LOCAL,
+    val engineKind: EngineKind = EngineKind.EDGE_CLOUD,
     val cloudAutoFallbackLocal: Boolean = true,
+    val offlineFallbackKind: OfflineFallbackKind = OfflineFallbackKind.MULTITTS_XIAOXIAO,
+    val externalTtsPackage: String = "",
+    val multiTtsSpeedFactor: Float = 1.0f,
     val activeModelFolder: String = "kokoro-multi-lang-v1_1",
     val globalSpeed: Float = 1.2f,
     val splitDialogue: Boolean = true,
@@ -111,8 +125,11 @@ object AppPrefs {
                 if (s.isNotEmpty()) chars.add(s)
             }
             TtsSettings(
-                engineKind = EngineKind.fromId(o.optString("engineKind", "kokoro")),
+                engineKind = EngineKind.fromId(o.optString("engineKind", "edge")),
                 cloudAutoFallbackLocal = o.optBoolean("cloudAutoFallbackLocal", true),
+                offlineFallbackKind = OfflineFallbackKind.fromId(o.optString("offlineFallbackKind", "multitts")),
+                externalTtsPackage = o.optString("externalTtsPackage", "").trim(),
+                multiTtsSpeedFactor = o.optDouble("multiTtsSpeedFactor", 1.0).toFloat().coerceIn(0.4f, 4.0f),
                 activeModelFolder = o.optString("activeModelFolder", "kokoro-multi-lang-v1_1"),
                 globalSpeed = o.optDouble("globalSpeed", 1.2).toFloat().coerceIn(0.4f, 4.0f),
                 splitDialogue = o.optBoolean("splitDialogue", true),
@@ -157,6 +174,9 @@ object AppPrefs {
         val o = JSONObject().apply {
             put("engineKind", s.engineKind.id)
             put("cloudAutoFallbackLocal", s.cloudAutoFallbackLocal)
+            put("offlineFallbackKind", s.offlineFallbackKind.id)
+            put("externalTtsPackage", s.externalTtsPackage)
+            put("multiTtsSpeedFactor", s.multiTtsSpeedFactor.toDouble())
             put("activeModelFolder", s.activeModelFolder)
             put("globalSpeed", s.globalSpeed.toDouble())
             put("splitDialogue", s.splitDialogue)

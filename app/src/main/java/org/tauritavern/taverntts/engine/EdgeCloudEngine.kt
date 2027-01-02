@@ -5,6 +5,8 @@ import android.media.MediaCodec
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,16 +38,21 @@ object EdgeCloudEngine {
     private const val MAX_POOL_SIZE = 2
     private const val MAX_IDLE_MS = 26_000L
     private const val MAX_CONN_LIFETIME_MS = 120_000L
+    private const val OFFLINE_CIRCUIT_COOLDOWN_MS = 12_000L
 
     private val SHORT_VOICE_RE = Regex("""^([a-z]{2,}(?:-[A-Z][a-z]{3})?)-([A-Z]{2,})-(.+Neural)$""")
 
     class EdgeVoiceUnsupportedException(message: String) : IllegalArgumentException(message)
+    class EdgeNetworkOfflineException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
+
+    @Volatile
+    private var offlineCircuitUntilMs: Long = 0L
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
             .pingInterval(15, TimeUnit.SECONDS)
             .build()
     }
@@ -108,6 +115,7 @@ object EdgeCloudEngine {
                     synchronized(poolLock) {
                         prewarmingCount = (prewarmingCount - 1).coerceAtLeast(0)
                         if (created != null && created.isUsable(ver)) {
+                            offlineCircuitUntilMs = 0L
                             if (idlePool.size < MAX_POOL_SIZE) {
                                 idlePool.addLast(created)
                             } else {
@@ -146,6 +154,22 @@ object EdgeCloudEngine {
         }
     }
 
+    fun isNetworkLikelyAvailable(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    fun clearOfflineCircuit() {
+        offlineCircuitUntilMs = 0L
+    }
+
     fun synthesize(
         context: Context,
         text: String,
@@ -157,6 +181,16 @@ object EdgeCloudEngine {
     ): PcmChunk {
         val cleanText = sanitizeText(text)
         if (cleanText.isEmpty()) return PcmChunk(ByteArray(0), PcmAudioUtils.TARGET_SAMPLE_RATE)
+
+        if (!isNetworkLikelyAvailable(context)) {
+            throw EdgeNetworkOfflineException("手机当前无网络连接")
+        }
+        val now = System.currentTimeMillis()
+        if (now < offlineCircuitUntilMs) {
+            // Trigger background probe to lift circuit breaker automatically once internet recovers
+            prewarmConnectionsAsync(1, chromiumVersion)
+            throw EdgeNetworkOfflineException("云端网络暂不可达 (离线冷却保护中)")
+        }
 
         val safeVoice = VoiceCatalog.sanitizeEdgeVoice(voiceName, "zh-CN-XiaoxiaoNeural")
         val ver = chromiumVersion.trim().ifEmpty { "143.0.3650.75" }
@@ -252,17 +286,26 @@ object EdgeCloudEngine {
             }
         }
 
-        // Fresh connection path (with automatic 403 Date clock-skew adjustment + 1 transient retry)
+        // Fresh connection path: fail fast on network unreachable so offline fallback kicks in immediately
         var lastErr: Throwable? = null
         for (attempt in 0..1) {
             val fresh = try {
                 openNewConnectionWithSkewRetry(ver)
             } catch (e: Throwable) {
                 lastErr = e
+                val isNetTimeoutOrDns = e is java.net.UnknownHostException ||
+                    e is java.net.ConnectException ||
+                    e is java.net.SocketTimeoutException ||
+                    (e.message?.contains("握手超时") == true)
+                if (isNetTimeoutOrDns) {
+                    offlineCircuitUntilMs = System.currentTimeMillis() + OFFLINE_CIRCUIT_COOLDOWN_MS
+                    throw EdgeNetworkOfflineException("Edge 云端网络不可达: ${e.message}", e)
+                }
                 if (attempt == 0) continue else throw e
             }
             try {
                 val bytes = fresh.executeSsmlTurn(text, safeVoice, ratePct, pitchHz)
+                offlineCircuitUntilMs = 0L
                 returnConnectionToPool(fresh, ver)
                 // Keep 2 sockets warm for parallel prefetch
                 prewarmConnectionsAsync(MAX_POOL_SIZE, ver)
@@ -480,10 +523,10 @@ object EdgeCloudEngine {
         }
 
         fun awaitOpen() {
-            val ok = openLatch.await(10, TimeUnit.SECONDS)
+            val ok = openLatch.await(4500, TimeUnit.MILLISECONDS)
             if (!ok) {
                 closeQuietly()
-                throw RuntimeException("Edge 云端握手超时 (>10s)")
+                throw RuntimeException("Edge 云端握手超时 (>4.5s)")
             }
             handshakeFailure?.let {
                 closeQuietly()

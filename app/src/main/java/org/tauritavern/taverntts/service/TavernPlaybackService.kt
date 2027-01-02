@@ -90,11 +90,21 @@ class TavernPlaybackService : Service() {
         _running.value = true
 
         startOrRestartBridgeServer(AppPrefs.current.bridgePort)
-        org.tauritavern.taverntts.engine.KokoroLocalEngine.prewarmAsync(applicationContext)
-        if (AppPrefs.current.engineKind == org.tauritavern.taverntts.engine.EngineKind.EDGE_CLOUD) {
+        val curPrefs = AppPrefs.current
+        if (curPrefs.engineKind == org.tauritavern.taverntts.engine.EngineKind.KOKORO_LOCAL ||
+            (curPrefs.cloudAutoFallbackLocal && curPrefs.offlineFallbackKind == org.tauritavern.taverntts.engine.OfflineFallbackKind.KOKORO_LOCAL)
+        ) {
+            org.tauritavern.taverntts.engine.KokoroLocalEngine.prewarmAsync(applicationContext)
+        }
+        if (curPrefs.engineKind == org.tauritavern.taverntts.engine.EngineKind.MULTITTS_LOCAL ||
+            (curPrefs.cloudAutoFallbackLocal && curPrefs.offlineFallbackKind == org.tauritavern.taverntts.engine.OfflineFallbackKind.MULTITTS_XIAOXIAO)
+        ) {
+            org.tauritavern.taverntts.engine.LocalMultiTtsEngine.prewarmAsync(applicationContext, curPrefs)
+        }
+        if (curPrefs.engineKind == org.tauritavern.taverntts.engine.EngineKind.EDGE_CLOUD) {
             org.tauritavern.taverntts.engine.EdgeCloudEngine.prewarmConnectionsAsync(
                 2,
-                AppPrefs.current.edgeChromiumVersion
+                curPrefs.edgeChromiumVersion
             )
         }
 

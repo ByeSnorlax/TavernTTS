@@ -36,6 +36,7 @@ import org.tauritavern.taverntts.engine.EdgeCloudEngine
 import org.tauritavern.taverntts.engine.EngineKind
 import org.tauritavern.taverntts.engine.PcmAudioUtils
 import org.tauritavern.taverntts.engine.RoleVoiceConfig
+import org.tauritavern.taverntts.engine.SegmentRole
 import org.tauritavern.taverntts.engine.SynthesisSubTask
 
 data class PlaybackSnapshot(
@@ -194,6 +195,7 @@ object PlaybackController {
         roleConfig: RoleVoiceConfig,
         sampleText: String,
         roleTitle: String,
+        role: SegmentRole = SegmentRole.NARRATOR,
         onErrorMain: ((String) -> Unit)? = null
     ) {
         init(context)
@@ -229,8 +231,65 @@ object PlaybackController {
         val appCtx = context.applicationContext
         val job = scope.launch {
             val settings = AppPrefs.current
-            val tasks = DualEngineSynthesizer.buildRolePreviewSubTasks(appCtx, clean, roleConfig, settings)
+            val tasks = DualEngineSynthesizer.buildRolePreviewSubTasks(appCtx, clean, roleConfig, role, settings)
             val ok = streamPreviewTasks(appCtx, sid, clean, tasks, settings, onErrorMain)
+            if (ok && isSessionCurrent(sid)) {
+                stop(floorFinished = true)
+            }
+        }
+        synchronized(lock) {
+            if (isSessionCurrent(sid)) playJob = job else job.cancel()
+        }
+    }
+
+    /**
+     * One-tap direct preview of the user's installed Local MultiTTS Offline Dual-Xiaoxiao
+     * (Narrator + Dialogue in one sentence), even while connected to Wi-Fi / 5G!
+     */
+    fun previewLocalMultiTtsOfflineXiaoxiao(
+        context: Context,
+        onErrorMain: ((String) -> Unit)? = null
+    ) {
+        init(context)
+        val sample = "房门在身后沉稳合拢，她轻声开口：“现在断网时会自动切换到原本的本地晓晓无缝接着读了。”"
+        val sid: Long
+        synchronized(lock) {
+            cancelLocked()
+            sid = ++sessionCounter
+            chunksList = listOf(sample)
+            speedOverride = null
+            _snapshot.value = PlaybackSnapshot(
+                sessionId = sid,
+                playing = true,
+                paused = false,
+                synthesizing = true,
+                mesId = null,
+                title = "本地离线晓晓试听",
+                currentText = sample,
+                chunkIndex = 0,
+                totalChunks = 1,
+                speed = AppPrefs.current.globalSpeed,
+                engineNote = "本地离线晓晓 (MultiTTS)",
+                lastError = null
+            )
+        }
+
+        TavernPlaybackService.ensureRunning(context)
+        requestAudioFocus(context)
+        emitState()
+
+        val appCtx = context.applicationContext
+        val job = scope.launch {
+            val forcedSettings = AppPrefs.current.copy(engineKind = EngineKind.MULTITTS_LOCAL)
+            val tasks = DualEngineSynthesizer.buildSubTasks(
+                context = appCtx,
+                paragraph = sample,
+                speedOverride = null,
+                settings = forcedSettings,
+                allowFallback = false,
+                isLeadParagraph = true
+            )
+            val ok = streamPreviewTasks(appCtx, sid, sample, tasks, forcedSettings, onErrorMain)
             if (ok && isSessionCurrent(sid)) {
                 stop(floorFinished = true)
             }
@@ -385,11 +444,13 @@ object PlaybackController {
         spd: Float?
     ): Boolean = coroutineScope {
         val settings = AppPrefs.current
-        if (settings.engineKind == EngineKind.EDGE_CLOUD) {
+        if (settings.engineKind == EngineKind.EDGE_CLOUD && EdgeCloudEngine.isNetworkLikelyAvailable(context)) {
             EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
         }
-
-        val concurrency = if (settings.engineKind == EngineKind.EDGE_CLOUD) 2 else 1
+        // Only run 2 concurrent workers when Edge Cloud is online; offline MultiTTS / Kokoro serialize on 1 worker!
+        val useParallelEdge = settings.engineKind == EngineKind.EDGE_CLOUD &&
+            EdgeCloudEngine.isNetworkLikelyAvailable(context)
+        val concurrency = if (useParallelEdge) 2 else 1
         val semaphore = Semaphore(concurrency)
         val readyChannel = Channel<Deferred<Result<SynthesizedSlice>>>(capacity = 8)
         val sr = PcmAudioUtils.TARGET_SAMPLE_RATE

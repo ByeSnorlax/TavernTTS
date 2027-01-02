@@ -175,8 +175,17 @@ class TavernBridgeServer(
         if (prefs.engineKind == EngineKind.EDGE_CLOUD) {
             EdgeCloudEngine.prewarmConnectionsAsync(2, prefs.edgeChromiumVersion)
         }
+        if (prefs.engineKind == EngineKind.MULTITTS_LOCAL ||
+            (prefs.cloudAutoFallbackLocal && prefs.offlineFallbackKind == org.tauritavern.taverntts.engine.OfflineFallbackKind.MULTITTS_XIAOXIAO)
+        ) {
+            org.tauritavern.taverntts.engine.LocalMultiTtsEngine.prewarmAsync(context, prefs)
+        }
         val snap = PlaybackController.snapshot.value
         val modelReady = KokoroLocalEngine.isModelInstalled(context, prefs.activeModelFolder)
+        val multiTtsReady = org.tauritavern.taverntts.engine.LocalMultiTtsEngine.isAnyExternalEngineAvailable(
+            context,
+            prefs.externalTtsPackage
+        )
         val res = JSONObject().apply {
             put("ok", true)
             put("app", "TavernTTS")
@@ -185,6 +194,8 @@ class TavernBridgeServer(
             put("engineLabel", prefs.engineKind.label)
             put("activeModel", prefs.activeModelFolder)
             put("localModelReady", modelReady)
+            put("multiTtsReady", multiTtsReady)
+            put("offlineFallback", prefs.offlineFallbackKind.id)
             put("characterCount", prefs.characterNames.size)
             put("playback", snap.toJson("state"))
         }
