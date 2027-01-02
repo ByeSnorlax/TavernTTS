@@ -96,6 +96,11 @@ class TavernPlaybackService : Service() {
         ) {
             org.tauritavern.taverntts.engine.KokoroLocalEngine.prewarmAsync(applicationContext)
         }
+        if (curPrefs.engineKind == org.tauritavern.taverntts.engine.EngineKind.CUSTOM_VITS ||
+            (curPrefs.cloudAutoFallbackLocal && curPrefs.offlineFallbackKind == org.tauritavern.taverntts.engine.OfflineFallbackKind.CUSTOM_VITS)
+        ) {
+            org.tauritavern.taverntts.engine.CustomVitsLocalEngine.prewarmAsync(applicationContext)
+        }
         if (curPrefs.engineKind == org.tauritavern.taverntts.engine.EngineKind.MULTITTS_LOCAL ||
             (curPrefs.cloudAutoFallbackLocal && curPrefs.offlineFallbackKind == org.tauritavern.taverntts.engine.OfflineFallbackKind.MULTITTS_XIAOXIAO)
         ) {

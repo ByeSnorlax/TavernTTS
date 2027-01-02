@@ -77,6 +77,13 @@ object DualEngineSynthesizer {
                 KokoroLocalEngine.prewarmAsync(context)
                 return
             }
+            EngineKind.CUSTOM_VITS -> {
+                CustomVitsLocalEngine.prewarmAsync(context)
+                if (settings.customVoiceDialogueOnly && EdgeCloudEngine.isNetworkLikelyAvailable(context)) {
+                    EdgeCloudEngine.prewarmConnectionsAsync(1, settings.edgeChromiumVersion)
+                }
+                return
+            }
             EngineKind.MULTITTS_LOCAL -> {
                 LocalMultiTtsEngine.prewarmAsync(context, settings)
                 return
@@ -157,7 +164,11 @@ object DualEngineSynthesizer {
         val finalVol = roleCfg.baseVolume.coerceIn(0.2f, 2.2f)
         val speedScale = finalSpeed.coerceIn(0.75f, 2.4f)
 
-        if (settings.engineKind == EngineKind.KOKORO_LOCAL) {
+        val useLocalClauseSplit = settings.engineKind == EngineKind.KOKORO_LOCAL ||
+            (settings.engineKind == EngineKind.CUSTOM_VITS &&
+                !(settings.customVoiceDialogueOnly && role == SegmentRole.NARRATOR))
+
+        if (useLocalClauseSplit) {
             val clauses = DynamicLexiconManager.splitForKokoroStreaming(rawText, settings)
             clauses.forEachIndexed { idx, clause ->
                 val baseMs = when {
@@ -194,6 +205,28 @@ object DualEngineSynthesizer {
                     context = context,
                     text = task.text,
                     sid = task.roleConfig.kokoroSid,
+                    speed = task.finalSpeed,
+                    volumeGain = task.finalVol,
+                    settings = settings
+                )
+            }
+            EngineKind.CUSTOM_VITS -> {
+                // Optional RP Hybrid Mode: narrator uses Xiaoxiao (Cloud Edge -> Offline MultiTTS fallback),
+                // while character dialogue speaks in the user's custom trained voice!
+                if (settings.customVoiceDialogueOnly && task.role == SegmentRole.NARRATOR) {
+                    return executeSubTask(
+                        context = context,
+                        task = task,
+                        settings = settings.copy(engineKind = EngineKind.EDGE_CLOUD)
+                    )
+                }
+                val dir = ModelRepository.resolveCustomVoiceDir(context, settings.activeCustomVoiceFolder)
+                    ?: ModelRepository.findAnyCustomVoiceDir(context)
+                val label = dir?.let { CustomVitsLocalEngine.readVoiceDisplayName(it) } ?: "私人声线"
+                lastEngineUsedNote = "🎤 私人声线 ($label)"
+                CustomVitsLocalEngine.synthesize(
+                    context = context,
+                    text = task.text,
                     speed = task.finalSpeed,
                     volumeGain = task.finalVol,
                     settings = settings
@@ -256,7 +289,19 @@ object DualEngineSynthesizer {
         originalErr: Throwable
     ): PcmChunk {
         val hasMultiTts = LocalMultiTtsEngine.isAnyExternalEngineAvailable(context, settings.externalTtsPackage)
+        val hasCustomVits = CustomVitsLocalEngine.isVoiceInstalled(context, settings.activeCustomVoiceFolder)
         val hasKokoro = KokoroLocalEngine.isModelInstalled(context, settings.activeModelFolder)
+
+        if (settings.offlineFallbackKind == OfflineFallbackKind.CUSTOM_VITS && hasCustomVits) {
+            lastEngineUsedNote = "📴 断网降级 -> 私人声线"
+            return CustomVitsLocalEngine.synthesize(
+                context = context,
+                text = task.text,
+                speed = task.finalSpeed,
+                volumeGain = task.finalVol,
+                settings = settings
+            )
+        }
 
         if (settings.offlineFallbackKind == OfflineFallbackKind.MULTITTS_XIAOXIAO) {
             if (hasMultiTts) {

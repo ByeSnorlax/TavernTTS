@@ -25,8 +25,8 @@ android {
         applicationId = "org.tauritavern.taverntts"
         minSdk = 26
         targetSdk = 35
-        versionCode = 108
-        versionName = "1.0.8"
+        versionCode = 109
+        versionName = "1.0.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

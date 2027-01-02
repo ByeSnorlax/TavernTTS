@@ -11,6 +11,7 @@ import org.json.JSONObject
 enum class EngineKind(val id: String, val label: String) {
     EDGE_CLOUD("edge", "免费云端满血晓晓 (Edge)"),
     MULTITTS_LOCAL("multitts", "本地离线晓晓 (直连手机 MultiTTS)"),
+    CUSTOM_VITS("custom_vits", "🎤 私人定制声线 (自训练 ONNX 语音包)"),
     KOKORO_LOCAL("kokoro", "本地离线 Kokoro v1.1-zh");
 
     companion object {
@@ -21,6 +22,7 @@ enum class EngineKind(val id: String, val label: String) {
 
 enum class OfflineFallbackKind(val id: String, val label: String) {
     MULTITTS_XIAOXIAO("multitts", "原本的本地晓晓 (MultiTTS)"),
+    CUSTOM_VITS("custom_vits", "私人自训练声线"),
     KOKORO_LOCAL("kokoro", "本地 Kokoro v1.1");
 
     companion object {
@@ -43,6 +45,8 @@ data class TtsSettings(
     val offlineFallbackKind: OfflineFallbackKind = OfflineFallbackKind.MULTITTS_XIAOXIAO,
     val externalTtsPackage: String = "",
     val multiTtsSpeedFactor: Float = 1.0f,
+    val activeCustomVoiceFolder: String = "",
+    val customVoiceDialogueOnly: Boolean = false,
     val activeModelFolder: String = "kokoro-multi-lang-v1_1",
     val globalSpeed: Float = 1.2f,
     val splitDialogue: Boolean = true,
@@ -130,6 +134,8 @@ object AppPrefs {
                 offlineFallbackKind = OfflineFallbackKind.fromId(o.optString("offlineFallbackKind", "multitts")),
                 externalTtsPackage = o.optString("externalTtsPackage", "").trim(),
                 multiTtsSpeedFactor = o.optDouble("multiTtsSpeedFactor", 1.0).toFloat().coerceIn(0.4f, 4.0f),
+                activeCustomVoiceFolder = o.optString("activeCustomVoiceFolder", "").trim(),
+                customVoiceDialogueOnly = o.optBoolean("customVoiceDialogueOnly", false),
                 activeModelFolder = o.optString("activeModelFolder", "kokoro-multi-lang-v1_1"),
                 globalSpeed = o.optDouble("globalSpeed", 1.2).toFloat().coerceIn(0.4f, 4.0f),
                 splitDialogue = o.optBoolean("splitDialogue", true),
@@ -177,6 +183,8 @@ object AppPrefs {
             put("offlineFallbackKind", s.offlineFallbackKind.id)
             put("externalTtsPackage", s.externalTtsPackage)
             put("multiTtsSpeedFactor", s.multiTtsSpeedFactor.toDouble())
+            put("activeCustomVoiceFolder", s.activeCustomVoiceFolder)
+            put("customVoiceDialogueOnly", s.customVoiceDialogueOnly)
             put("activeModelFolder", s.activeModelFolder)
             put("globalSpeed", s.globalSpeed.toDouble())
             put("splitDialogue", s.splitDialogue)

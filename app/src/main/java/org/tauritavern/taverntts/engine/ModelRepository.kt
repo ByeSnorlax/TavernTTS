@@ -106,6 +106,68 @@ object ModelRepository {
     fun modelsRootDir(context: Context): File =
         File(context.filesDir, "models").apply { mkdirs() }
 
+    fun customVoicesRootDir(context: Context): File =
+        File(context.filesDir, "custom_voices").apply { mkdirs() }
+
+    fun resolveCustomVoiceDir(context: Context, folderName: String): File? {
+        if (folderName.isBlank()) return null
+        val dir = File(customVoicesRootDir(context), folderName)
+        return if (isValidCustomVitsDir(dir)) dir else null
+    }
+
+    fun findAnyCustomVoiceDir(context: Context): File? {
+        val root = customVoicesRootDir(context)
+        return root.listFiles()?.firstOrNull { !it.name.startsWith(".") && isValidCustomVitsDir(it) }
+    }
+
+    fun listInstalledCustomVoices(context: Context): List<CustomVoicePackInfo> {
+        val root = customVoicesRootDir(context)
+        val dirs = root.listFiles()?.filter { !it.name.startsWith(".") && isValidCustomVitsDir(it) }
+            ?: emptyList()
+        return dirs.sortedBy { it.name }.map { dir ->
+            val bytes = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            CustomVoicePackInfo(
+                folderName = dir.name,
+                displayName = CustomVitsLocalEngine.readVoiceDisplayName(dir),
+                sizeMb = (bytes / 1048576L).toInt().coerceAtLeast(1)
+            )
+        }
+    }
+
+    fun isValidCustomVitsDir(dir: File): Boolean = validateCustomVitsDirDetail(dir) == null
+
+    fun validateCustomVitsDirDetail(dir: File): String? {
+        if (!dir.isDirectory) return "目录不存在"
+        val fp32 = File(dir, "model.onnx")
+        val int8 = File(dir, "model.int8.onnx")
+        val onnxOk = (fp32.isFile && fp32.length() > 10_000_000L) ||
+            (int8.isFile && int8.length() > 8_000_000L)
+        if (!onnxOk) {
+            return "缺少 model.onnx (或体积异常 <10MB)"
+        }
+        val tokens = File(dir, "tokens.txt")
+        if (!tokens.isFile || tokens.length() < 40L) {
+            return "缺少 tokens.txt"
+        }
+        val lex = File(dir, "lexicon.txt")
+        if (!lex.isFile || lex.length() < 5_000L) {
+            return "缺少 lexicon.txt"
+        }
+        return null
+    }
+
+    fun deleteCustomVoice(context: Context, folderName: String) {
+        CustomVitsLocalEngine.release()
+        File(customVoicesRootDir(context), folderName).deleteRecursively()
+        val remaining = findAnyCustomVoiceDir(context)
+        AppPrefs.update { cur ->
+            if (cur.activeCustomVoiceFolder == folderName) {
+                cur.copy(activeCustomVoiceFolder = remaining?.name.orEmpty())
+            } else cur
+        }
+        _modelsChangedTick.value++
+    }
+
     fun resolveModelDir(context: Context, folderName: String): File? {
         val dir = File(modelsRootDir(context), folderName)
         return if (isValidModelDir(dir)) dir else null
@@ -326,6 +388,41 @@ object ModelRepository {
                 }
             } ?: throw IllegalStateException("无法读取所选文件")
 
+            flattenSingleNestedSubfolderIfNeeded(stagingDir)
+
+            // Auto-detect whether the user imported a Custom VITS/MeloTTS voice pack (`lexicon.txt` without `voices.bin`)
+            // vs an official Kokoro pack (`voices.bin` + `lexicon-zh.txt`)!
+            val isCustomVits = isValidCustomVitsDir(stagingDir) && !File(stagingDir, "voices.bin").isFile
+            if (isCustomVits) {
+                val safeCustomFolder = displayName
+                    .substringBeforeLast('.')
+                    .replace(Regex("""[^a-zA-Z0-9_\-\u4e00-\u9fff]"""), "_")
+                    .trim('_')
+                    .ifBlank { "custom_voice" }
+                val customDest = File(customVoicesRootDir(context), safeCustomFolder)
+                CustomVitsLocalEngine.release()
+                customDest.deleteRecursively()
+                if (!stagingDir.renameTo(customDest)) {
+                    stagingDir.copyRecursively(customDest, overwrite = true)
+                    stagingDir.deleteRecursively()
+                }
+                val label = CustomVitsLocalEngine.readVoiceDisplayName(customDest)
+                AppPrefs.update {
+                    it.copy(
+                        activeCustomVoiceFolder = customDest.name,
+                        engineKind = EngineKind.CUSTOM_VITS
+                    )
+                }
+                CustomVitsLocalEngine.prewarmAsync(context)
+                _progress.value = ModelDownloadProgress(
+                    busy = false,
+                    targetFolder = customDest.name,
+                    stage = "✅ 私人定制语音包「$label」导入成功并已自动启用！现在可以直接试听了。",
+                    percent = 100
+                )
+                return Result.success(customDest)
+            }
+
             val invalidReason = validateModelDirDetail(stagingDir)
             if (invalidReason != null) {
                 throw IllegalStateException("压缩包校验未通过：$invalidReason")
@@ -489,6 +586,22 @@ object ModelRepository {
                 }
                 entry = zipIn.nextEntry
             }
+        }
+    }
+
+    private fun flattenSingleNestedSubfolderIfNeeded(dir: File) {
+        if (File(dir, "model.onnx").isFile || File(dir, "model.int8.onnx").isFile) return
+        val children = dir.listFiles()?.filter { !it.name.startsWith("__MACOSX") } ?: return
+        val singleDir = children.singleOrNull { it.isDirectory } ?: return
+        if (File(singleDir, "model.onnx").isFile || File(singleDir, "model.int8.onnx").isFile) {
+            singleDir.listFiles()?.forEach { child ->
+                val target = File(dir, child.name)
+                if (!child.renameTo(target)) {
+                    child.copyRecursively(target, overwrite = true)
+                    child.deleteRecursively()
+                }
+            }
+            singleDir.deleteRecursively()
         }
     }
 

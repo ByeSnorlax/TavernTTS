@@ -62,6 +62,9 @@ class MainActivity : ComponentActivity() {
         ) {
             LocalMultiTtsEngine.prewarmAsync(this, bootSettings)
         }
+        if (bootSettings.engineKind == EngineKind.CUSTOM_VITS) {
+            CustomVitsLocalEngine.prewarmAsync(this)
+        }
         AppSelfUpdater.checkUpdate(silent = true)
 
         setContent {
@@ -322,6 +325,9 @@ private fun DashboardTab(
     onGoModelTab: () -> Unit
 ) {
     val localReady = installedModels.isNotEmpty()
+    val customVoices = remember(settings.activeCustomVoiceFolder, settings.engineKind, installedModels) {
+        ModelRepository.listInstalledCustomVoices(context)
+    }
     val detectedMultiTts = remember(settings.externalTtsPackage, settings.engineKind, settings.offlineFallbackKind) {
         LocalMultiTtsEngine.resolveTargetEngine(context, settings.externalTtsPackage)
     }
@@ -357,6 +363,7 @@ private fun DashboardTab(
                 when (kind) {
                     EngineKind.EDGE_CLOUD -> EdgeCloudEngine.prewarmConnectionsAsync(2, settings.edgeChromiumVersion)
                     EngineKind.MULTITTS_LOCAL -> LocalMultiTtsEngine.prewarmAsync(context, settings)
+                    EngineKind.CUSTOM_VITS -> CustomVitsLocalEngine.prewarmAsync(context)
                     EngineKind.KOKORO_LOCAL -> KokoroLocalEngine.prewarmAsync(context)
                 }
             }
@@ -391,6 +398,15 @@ private fun DashboardTab(
                                 "⚠️ 未检测到本机 MultiTTS 应用，请确认已安装 MultiTTS 并配好离线晓晓"
                             }
                         }
+                        EngineKind.CUSTOM_VITS -> {
+                            val activePack = customVoices.find { it.folderName == settings.activeCustomVoiceFolder }
+                                ?: customVoices.firstOrNull()
+                            if (activePack != null) {
+                                "✅ 当前私人声线：${activePack.displayName}（纯手机离线极速推理 · 支持旁白晓晓+对白私人声线混搭）"
+                            } else {
+                                "在 AutoDL 训练导出的 .zip 语音包可在「模型库」一键导入，纯手机离线朗读"
+                            }
+                        }
                         EngineKind.KOKORO_LOCAL -> {
                             if (localReady) "✅ 已装模型：${settings.activeModelFolder}（备用纯离线 103 音色）"
                             else "备用纯离线模型（用原本的本地晓晓则无需下载此项）"
@@ -400,6 +416,24 @@ private fun DashboardTab(
                 }
             }
             Spacer(Modifier.height(8.dp))
+        }
+
+        if (settings.engineKind == EngineKind.CUSTOM_VITS) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "🎭 仅角色对白用私人声线（旁白继续用晓晓）",
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = settings.customVoiceDialogueOnly,
+                    onCheckedChange = { v -> AppPrefs.update { it.copy(customVoiceDialogueOnly = v) } }
+                )
+            }
         }
 
         if (settings.engineKind == EngineKind.EDGE_CLOUD) {
@@ -673,13 +707,80 @@ private fun ModelManagerTab(
     onModelsChanged: () -> Unit
 ) {
     var mirrorMode by remember { mutableStateOf("auto") }
+    val customVoices = remember(dlProgress.busy, settings.activeCustomVoiceFolder, installedModels) {
+        ModelRepository.listInstalledCustomVoices(context)
+    }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val name = queryDisplayName(context, uri) ?: "kokoro-multi-lang-v1_1.tar.bz2"
+            val name = queryDisplayName(context, uri) ?: "custom_voice_pack.zip"
             ModelRepository.startImportInBackground(context, uri, name)
+        }
+    }
+
+    SectionCard(title = "🎤 私人定制声线包（AutoDL 自训练 .zip 一键导入）", highlightColor = Color(0xFF38BDF8)) {
+        Text(
+            "把在 AutoDL 上用博主 MP3 训练导出的 TavernTTS_VoicePack_xxx.zip 传到手机，点下方按钮一键导入即可纯本地离线为你朗读！（也兼容导入本地 Kokoro .tar.bz2 包）",
+            fontSize = 12.5.sp,
+            color = Color(0xFFCBD5E1)
+        )
+        Spacer(Modifier.height(10.dp))
+        Button(
+            onClick = { filePicker.launch(arrayOf("*/*")) },
+            enabled = !dlProgress.busy,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("🎤 从手机导入私人训练语音包 (.zip)")
+        }
+
+        if (customVoices.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            customVoices.forEach { pack ->
+                val isUsing = settings.engineKind == EngineKind.CUSTOM_VITS &&
+                    (settings.activeCustomVoiceFolder == pack.folderName || settings.activeCustomVoiceFolder.isBlank())
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF0F172A))
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("🎙️ ${pack.displayName}", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${pack.folderName} · ${pack.sizeMb} MB", fontSize = 11.5.sp, color = Color(0xFF94A3B8))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(
+                            onClick = {
+                                CustomVitsLocalEngine.release()
+                                AppPrefs.update {
+                                    it.copy(
+                                        activeCustomVoiceFolder = pack.folderName,
+                                        engineKind = EngineKind.CUSTOM_VITS
+                                    )
+                                }
+                                onModelsChanged()
+                            },
+                            enabled = !isUsing
+                        ) {
+                            Text(if (isUsing) "使用中" else "启用", fontSize = 12.sp)
+                        }
+                        TextButton(
+                            onClick = {
+                                ModelRepository.deleteCustomVoice(context, pack.folderName)
+                                onModelsChanged()
+                            }
+                        ) {
+                            Text("删除", color = Color(0xFFF87171), fontSize = 12.sp)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
         }
     }
 
@@ -884,6 +985,24 @@ private fun VoiceAndSpeedTab(
             )
         }
 
+        if (settings.engineKind == EngineKind.CUSTOM_VITS) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "🎭 仅角色对白用私人声线（旁白继续用晓晓）",
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = settings.customVoiceDialogueOnly,
+                    onCheckedChange = { v -> AppPrefs.update { it.copy(customVoiceDialogueOnly = v) } }
+                )
+            }
+        }
+
         if (settings.engineKind == EngineKind.EDGE_CLOUD) {
             Spacer(Modifier.height(8.dp))
             Text(
@@ -1043,6 +1162,12 @@ private fun RoleVoiceEditorCard(
                 "当前音色：自动使用你 MultiTTS 内设好的旁白 / 对话离线晓晓",
                 fontSize = 13.sp,
                 color = Color(0xFF34D399)
+            )
+        } else if (engineKind == EngineKind.CUSTOM_VITS) {
+            Text(
+                "当前音色：使用你自训练导入的私人定制声线（可单独微调旁白/对话基准语速与音量）",
+                fontSize = 13.sp,
+                color = Color(0xFF38BDF8)
             )
         } else {
             val currentLabel = if (engineKind == EngineKind.KOKORO_LOCAL) {

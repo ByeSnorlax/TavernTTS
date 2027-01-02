@@ -204,4 +204,46 @@ class EngineUnitTest {
         assertEquals(samplePcm.size, parsed.pcm16Le.size)
         assertTrue(samplePcm.contentEquals(parsed.pcm16Le))
     }
+
+    @Test
+    fun customVitsMeloLexiconFormatterAndVoicePackValidator() {
+        val meloSingles = mapOf(
+            "摹" to (listOf("m", "o") to listOf("2", "2")),
+            "娑" to (listOf("s", "uo") to listOf("1", "1")),
+            "碗" to (listOf("w", "an") to listOf("3", "3")),
+            "尔" to (listOf("er") to listOf("3"))
+        )
+
+        val moSuoLine = org.tauritavern.taverntts.engine.CustomVitsLocalEngine.buildMeloLexiconLine(
+            targetWord = "摩挲",
+            readingHomophone = "摹娑",
+            singles = meloSingles
+        )
+        assertEquals("摩挲 m o s uo 2 2 1 1", moSuoLine)
+
+        // Two consecutive 3rd-tone characters apply Mandarin 3-3 -> 2-3 sandhi across all phones of first char
+        val wanErLine = org.tauritavern.taverntts.engine.CustomVitsLocalEngine.buildMeloLexiconLine(
+            targetWord = "碗尔",
+            readingHomophone = "碗尔",
+            singles = meloSingles
+        )
+        assertEquals("碗尔 w an er 2 2 3", wanErLine)
+        // Token count after word MUST be strictly even so sherpa-onnx MeloTtsLexicon never aborts
+        val tokensAfterWord = wanErLine!!.split(" ").drop(1)
+        assertEquals(0, tokensAfterWord.size % 2)
+
+        val tmpRoot = java.nio.file.Files.createTempDirectory("taverntts_custom_vits_test").toFile()
+        try {
+            val packDir = java.io.File(tmpRoot, "voice_blogger").apply { mkdirs() }
+            java.io.RandomAccessFile(java.io.File(packDir, "model.onnx"), "rw").use { it.setLength(18_000_000L) }
+            java.io.RandomAccessFile(java.io.File(packDir, "tokens.txt"), "rw").use { it.setLength(256L) }
+            java.io.RandomAccessFile(java.io.File(packDir, "lexicon.txt"), "rw").use { it.setLength(32_000L) }
+            java.io.File(packDir, "voice_meta.json").writeText("{\"name\":\"温柔博主\"}", Charsets.UTF_8)
+
+            assertTrue(org.tauritavern.taverntts.engine.ModelRepository.isValidCustomVitsDir(packDir))
+            assertEquals("温柔博主", org.tauritavern.taverntts.engine.CustomVitsLocalEngine.readVoiceDisplayName(packDir))
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
 }
