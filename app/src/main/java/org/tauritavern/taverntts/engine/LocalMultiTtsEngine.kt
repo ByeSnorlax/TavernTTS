@@ -14,6 +14,8 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 data class ExternalTtsEngineInfo(
     val packageName: String,
@@ -189,19 +191,20 @@ object LocalMultiTtsEngine {
             releaseLocked()
 
             val initLatch = CountDownLatch(1)
-            @Volatile var initStatus = TextToSpeech.ERROR
-            @Volatile var createdInstance: TextToSpeech? = null
+            val initStatusRef = AtomicInteger(TextToSpeech.ERROR)
+            val createdRef = AtomicReference<TextToSpeech?>(null)
 
             Handler(Looper.getMainLooper()).post {
                 try {
-                    createdInstance = TextToSpeech(
+                    val created = TextToSpeech(
                         appContext,
                         { status ->
-                            initStatus = status
+                            initStatusRef.set(status)
                             initLatch.countDown()
                         },
                         targetPkg
                     )
+                    createdRef.set(created)
                 } catch (e: Throwable) {
                     Log.e(TAG, "Failed constructing TextToSpeech for $targetPkg", e)
                     initLatch.countDown()
@@ -209,7 +212,8 @@ object LocalMultiTtsEngine {
             }
 
             val completed = initLatch.await(8, TimeUnit.SECONDS)
-            val inst = createdInstance
+            val inst = createdRef.get()
+            val initStatus = initStatusRef.get()
             if (!completed || inst == null || initStatus != TextToSpeech.SUCCESS) {
                 try { inst?.shutdown() } catch (_: Throwable) {}
                 throw IllegalStateException("绑定本机 TTS ($targetPkg) 超时或被系统拦截关联启动 (status=$initStatus)")
